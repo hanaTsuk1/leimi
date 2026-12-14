@@ -1,0 +1,8 @@
+[package]
+name = "leimi_reactivity"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bevy_ecs = "0.20.1"
+bevy_app = "0.20.1"

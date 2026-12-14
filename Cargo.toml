@@ -1,0 +1,15 @@
+[package]
+name = "leimi"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[dependencies]
+leimi_reactivity = { path = "crates/leimi_reactivity"}
+
+[dev-dependencies]
+bevy_ecs = "0.20.1"
+bevy_app = "0.20.1"
