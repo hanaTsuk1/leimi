@@ -139,7 +139,7 @@ struct MemoOrder(Vec<Entity>);
 pub struct EffectDependency(EntityHashSet);
 
 pub struct EffectContext<'w, 's, 'a> {
-    value: EntityHashMap<UnsafeCell<Mut<'a, Signal>>>,
+    value: EntityHashMap<Mut<'a, Signal>>,
     entity: Entity,
     commands: UnsafeCell<&'a mut Commands<'w, 's>>,
 }
@@ -149,7 +149,7 @@ impl<'w, 's, 'a> EffectContext<'w, 's, 'a> {
     pub fn get<T: 'static, R>(&self, entity: Entity, cb: impl Fn(&T) -> R) -> R {
         if let Some(signal) = self.value.get(&entity) {
             self.manage_relationship(entity);
-            let value = unsafe { signal.as_ref_unchecked().get::<T>() };
+            let value = signal.get::<T>();
             cb(value)
         } else {
             panic!("entity has no signal while calling `get`");
@@ -157,9 +157,9 @@ impl<'w, 's, 'a> EffectContext<'w, 's, 'a> {
     }
 
     #[track_caller]
-    pub fn set<T: 'static>(&self, entity: Entity, cb: impl Fn(&mut T)) {
-        if let Some(signal) = self.value.get(&entity) {
-            let value = unsafe { signal.as_mut_unchecked().get_mut::<T>() };
+    pub fn set<T: 'static>(&mut self, entity: Entity, cb: impl Fn(&mut T)) {
+        if let Some(signal) = self.value.get_mut(&entity) {
+            let value = signal.get_mut::<T>();
             cb(value);
         } else {
             panic!("entity has no signal while calling `set`");
@@ -206,10 +206,7 @@ fn apply_memo(
         };
 
         if changed {
-            let value = signals
-                .iter_mut()
-                .map(|(entity, value)| (entity, UnsafeCell::new(value)))
-                .collect::<EntityHashMap<_>>();
+            let value = signals.iter_mut().collect();
             let ctx = EffectContext {
                 value,
                 entity,
@@ -243,10 +240,7 @@ fn apply_effect(
         };
 
         if changed {
-            let value = signals
-                .iter_mut()
-                .map(|(entity, value)| (entity, UnsafeCell::new(value)))
-                .collect::<EntityHashMap<_>>();
+            let value = signals.iter_mut().collect();
             let ctx = EffectContext {
                 value,
                 entity,
