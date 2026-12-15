@@ -207,6 +207,7 @@ fn apply_memo(
 
         if changed {
             let value = signals.iter_mut().collect();
+            commands.entity(entity).remove::<EffectDependency>();
             let ctx = EffectContext {
                 value,
                 entity,
@@ -241,6 +242,7 @@ fn apply_effect(
 
         if changed {
             let value = signals.iter_mut().collect();
+            commands.entity(entity).remove::<EffectDependency>();
             let ctx = EffectContext {
                 value,
                 entity,
@@ -300,5 +302,41 @@ impl Plugin for ReactivityPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<MemoOrder>()
             .add_systems(PostUpdate, (apply_memo, apply_effect).chain());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_conditional_memo() {
+        let mut app = App::new();
+        app.add_plugins(ReactivityPlugin);
+        let world = app.world_mut();
+        let flag = world.spawn_signal(true).id();
+        let count = world.spawn_signal(0u32).id();
+        let memo = world
+            .spawn_memo(move |ctx| {
+                let flag = ctx.get::<bool, _>(flag, |a| *a);
+                if flag {
+                    ctx.get::<u32, _>(count, |a| *a).into_signal()
+                } else {
+                    0.into_signal()
+                }
+            })
+            .id();
+        app.update();
+        let world = app.world_mut();
+        let effect_dependency = world.entity(memo).get::<EffectDependency>().unwrap();
+        assert_eq!(effect_dependency.0.len(), 2);
+
+        world
+            .entity_mut(flag)
+            .modify_component(|singal: &mut Signal| *singal.get_mut() = false);
+        app.update();
+        let world = app.world_mut();
+        let effect_dependency = world.entity(memo).get::<EffectDependency>().unwrap();
+        assert_eq!(effect_dependency.0.len(), 1);
     }
 }
