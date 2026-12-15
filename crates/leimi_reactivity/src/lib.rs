@@ -8,7 +8,7 @@ use bevy_app::{App, Plugin, PostUpdate};
 use bevy_ecs::{
     change_detection::DetectChanges,
     component::Component,
-    entity::{Entity, EntityHashMap, EntityHashSet},
+    entity::{Entity, EntityHashSet},
     relationship::RelationshipSourceCollection,
     resource::Resource,
     schedule::IntoScheduleConfigs,
@@ -138,16 +138,16 @@ struct MemoOrder(Vec<Entity>);
 #[derive(Component)]
 pub struct EffectDependency(EntityHashSet);
 
-pub struct EffectContext<'w, 's, 'a> {
-    value: EntityHashMap<Mut<'a, Signal>>,
+pub struct EffectContext<'qw, 'qs, 'cw, 'cs, 'a> {
+    signals: Query<'qw, 'qs, &'static mut Signal>,
     entity: Entity,
-    commands: UnsafeCell<&'a mut Commands<'w, 's>>,
+    commands: UnsafeCell<&'a mut Commands<'cw, 'cs>>,
 }
 
-impl<'w, 's, 'a> EffectContext<'w, 's, 'a> {
+impl<'qw, 'qs, 'cw, 'cs, 'a> EffectContext<'qw, 'qs, 'cw, 'cs, 'a> {
     #[track_caller]
     pub fn get<T: 'static, R>(&self, entity: Entity, cb: impl Fn(&T) -> R) -> R {
-        if let Some(signal) = self.value.get(&entity) {
+        if let Ok(signal) = self.signals.get(entity) {
             self.manage_relationship(entity);
             let value = signal.get::<T>();
             cb(value)
@@ -158,7 +158,7 @@ impl<'w, 's, 'a> EffectContext<'w, 's, 'a> {
 
     #[track_caller]
     pub fn set<T: 'static>(&mut self, entity: Entity, cb: impl Fn(&mut T)) {
-        if let Some(signal) = self.value.get_mut(&entity) {
+        if let Ok(mut signal) = self.signals.get_mut(entity) {
             let value = signal.get_mut::<T>();
             cb(value);
         } else {
@@ -187,7 +187,7 @@ impl<'w, 's, 'a> EffectContext<'w, 's, 'a> {
 fn apply_memo(
     memo_order: Res<MemoOrder>,
     mut memos: Query<(Entity, &mut Memo, Option<&EffectDependency>)>,
-    mut signals: Query<(Entity, Mut<Signal>)>,
+    mut signals: Query<&'static mut Signal>,
     mut commands: Commands,
 ) {
     let mut order_memos = memos.iter_many_mut(&memo_order.0).matched();
@@ -196,9 +196,8 @@ fn apply_memo(
         let changed = if let Some(effect_dependency) = effect_dependency {
             effect_dependency.0.iter().any(|&entity| {
                 signals
-                    .get(entity)
+                    .get_mut(entity)
                     .expect("failed to find signal associated with memo")
-                    .1
                     .is_changed()
             })
         } else {
@@ -206,16 +205,15 @@ fn apply_memo(
         };
 
         if changed {
-            let value = signals.iter_mut().collect();
             commands.entity(entity).remove::<EffectDependency>();
             let ctx = EffectContext {
-                value,
+                signals: signals.reborrow(),
                 entity,
                 commands: UnsafeCell::new(&mut commands),
             };
 
             let value = memo.run(ctx);
-            if let Ok((_, mut signal)) = signals.get_mut(entity) {
+            if let Ok(mut signal) = signals.get_mut(entity) {
                 *signal = value;
             }
         }
@@ -224,16 +222,15 @@ fn apply_memo(
 
 fn apply_effect(
     effects: Query<(Entity, &mut Effect, Option<&EffectDependency>)>,
-    mut signals: Query<(Entity, Mut<Signal>)>,
+    mut signals: Query<&'static mut Signal>,
     mut commands: Commands,
 ) {
     for (entity, mut effect, effect_dependency) in effects {
         let changed = if let Some(effect_dependency) = effect_dependency {
             effect_dependency.0.iter().any(|&entity| {
                 signals
-                    .get(entity)
+                    .get_mut(entity)
                     .expect("failed to find signal associated with effect")
-                    .1
                     .is_changed()
             })
         } else {
@@ -241,10 +238,9 @@ fn apply_effect(
         };
 
         if changed {
-            let value = signals.iter_mut().collect();
             commands.entity(entity).remove::<EffectDependency>();
             let ctx = EffectContext {
-                value,
+                signals: signals.reborrow(),
                 entity,
                 commands: UnsafeCell::new(&mut commands),
             };
