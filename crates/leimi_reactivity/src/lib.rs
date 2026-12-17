@@ -1,5 +1,5 @@
 use std::{
-    any::{Any, type_name},
+    any::{Any, TypeId, type_name},
     cell::UnsafeCell,
     ops::{Deref, DerefMut},
 };
@@ -7,13 +7,13 @@ use std::{
 use bevy_app::{App, Plugin, PostUpdate};
 use bevy_ecs::{
     change_detection::DetectChanges,
-    component::Component,
+    component::{Component, Mutable},
     entity::{Entity, EntityHashSet},
     relationship::RelationshipSourceCollection,
     resource::Resource,
     schedule::IntoScheduleConfigs,
-    system::{Commands, Query, Res},
-    world::{EntityWorldMut, Mut, World},
+    system::{Commands, Query, Res, SystemState},
+    world::{EntityWorldMut, Mut, World, unsafe_world_cell::UnsafeWorldCell},
 };
 
 pub trait SignalValue: Any + Send + Sync {}
@@ -142,15 +142,15 @@ pub struct EffectContext<'qw, 'qs, 'cw, 'cs, 'a> {
     signals: Query<'qw, 'qs, &'static mut Signal>,
     entity: Entity,
     commands: UnsafeCell<&'a mut Commands<'cw, 'cs>>,
+    unsafe_world: UnsafeWorldCell<'a>,
 }
 
 impl<'qw, 'qs, 'cw, 'cs, 'a> EffectContext<'qw, 'qs, 'cw, 'cs, 'a> {
     #[track_caller]
-    pub fn get<T: 'static, R>(&self, entity: Entity, cb: impl Fn(&T) -> R) -> R {
+    pub fn get<T: 'static>(&self, entity: Entity) -> &T {
         if let Ok(signal) = self.signals.get(entity) {
             self.manage_relationship(entity);
-            let value = signal.get::<T>();
-            cb(value)
+            signal.get::<T>()
         } else {
             panic!("entity has no signal while calling `get`");
         }
@@ -164,6 +164,53 @@ impl<'qw, 'qs, 'cw, 'cs, 'a> EffectContext<'qw, 'qs, 'cw, 'cs, 'a> {
         } else {
             panic!("entity has no signal while calling `set`");
         }
+    }
+
+    #[track_caller]
+    pub fn get_component<T: Component>(&self, entity: Entity) -> &T {
+        if let Some(value) = self.try_get_component(entity) {
+            value
+        } else {
+            panic!("failed to find the `{}` component", type_name::<T>());
+        }
+    }
+
+    #[track_caller]
+    pub fn try_get_component<T: Component>(&self, entity: Entity) -> Option<&T> {
+        if self.is_forbidden_component::<T>() {
+            panic!("can not get `{}` component by context", type_name::<T>())
+        }
+        unsafe { self.unsafe_world.get_entity(entity).ok()?.get::<T>() }
+    }
+
+    #[track_caller]
+    pub fn set_component<T: Component<Mutability = Mutable>>(
+        &mut self,
+        entity: Entity,
+        cb: impl Fn(&mut T),
+    ) {
+        if let Some(mut value) = self.try_get_component_mut::<T>(entity) {
+            cb(&mut value);
+        } else {
+            panic!(
+                "failed to find the mutable `{}` component",
+                type_name::<T>()
+            );
+        }
+    }
+
+    #[track_caller]
+    pub fn try_get_component_mut<T: Component<Mutability = Mutable>>(
+        &mut self,
+        entity: Entity,
+    ) -> Option<Mut<'_, T>> {
+        if self.is_forbidden_component::<T>() {
+            panic!(
+                "can not get mutable `{}` component by context",
+                type_name::<T>()
+            )
+        }
+        unsafe { self.unsafe_world.get_entity(entity).ok()?.get_mut::<T>() }
     }
 
     fn manage_relationship(&self, entity: Entity) {
@@ -182,14 +229,37 @@ impl<'qw, 'qs, 'cw, 'cs, 'a> EffectContext<'qw, 'qs, 'cw, 'cs, 'a> {
                 .or_insert(EffectDependency(EntityHashSet::from_iter([entity])))
         };
     }
+
+    fn is_forbidden_component<T: Component>(&self) -> bool {
+        let target_type_id = TypeId::of::<T>();
+        let signal_type_id = TypeId::of::<Signal>();
+        let memo_type_id = TypeId::of::<Memo>();
+        let effect_type_id = TypeId::of::<Effect>();
+        let effect_dependency_type_id = TypeId::of::<EffectDependency>();
+        let memo_order_type_id = TypeId::of::<MemoOrder>();
+        [
+            signal_type_id,
+            memo_type_id,
+            effect_type_id,
+            effect_dependency_type_id,
+            memo_order_type_id,
+        ]
+        .contains(&target_type_id)
+    }
 }
 
-fn apply_memo(
-    memo_order: Res<MemoOrder>,
-    mut memos: Query<(Entity, &mut Memo, Option<&EffectDependency>)>,
-    mut signals: Query<&'static mut Signal>,
-    mut commands: Commands,
-) {
+type ApplyMemoParams = (
+    Res<'static, MemoOrder>,
+    Query<'static, 'static, (Entity, &'static mut Memo, Option<&'static EffectDependency>)>,
+    Query<'static, 'static, &'static mut Signal>,
+    Commands<'static, 'static>,
+);
+
+fn apply_memo(world: &mut World, system_state: &mut SystemState<ApplyMemoParams>) {
+    let unsafe_world = world.as_unsafe_world_cell();
+    let (memo_order, mut memos, mut signals, mut commands) =
+        unsafe { system_state.get_unchecked(unsafe_world).unwrap() };
+
     let mut order_memos = memos.iter_many_mut(&memo_order.0).matched();
 
     while let Some((entity, mut memo, effect_dependency)) = order_memos.fetch_next() {
@@ -206,26 +276,46 @@ fn apply_memo(
 
         if changed {
             commands.entity(entity).remove::<EffectDependency>();
+
             let ctx = EffectContext {
                 signals: signals.reborrow(),
                 entity,
                 commands: UnsafeCell::new(&mut commands),
+                unsafe_world,
             };
 
             let value = memo.run(ctx);
+
             if let Ok(mut signal) = signals.get_mut(entity) {
                 *signal = value;
             }
         }
     }
-}
 
-fn apply_effect(
-    effects: Query<(Entity, &mut Effect, Option<&EffectDependency>)>,
-    mut signals: Query<&'static mut Signal>,
-    mut commands: Commands,
-) {
-    for (entity, mut effect, effect_dependency) in effects {
+    drop((memo_order, memos, signals, commands));
+
+    system_state.apply(world);
+}
+type ApplyEffectParams = (
+    Query<
+        'static,
+        'static,
+        (
+            Entity,
+            &'static mut Effect,
+            Option<&'static EffectDependency>,
+        ),
+    >,
+    Query<'static, 'static, &'static mut Signal>,
+    Commands<'static, 'static>,
+);
+
+fn apply_effect(world: &mut World, system_state: &mut SystemState<ApplyEffectParams>) {
+    let unsafe_world = world.as_unsafe_world_cell();
+    let (mut effects, mut signals, mut commands) =
+        unsafe { system_state.get_unchecked(unsafe_world).unwrap() };
+
+    for (entity, mut effect, effect_dependency) in &mut effects {
         let changed = if let Some(effect_dependency) = effect_dependency {
             effect_dependency.0.iter().any(|&entity| {
                 signals
@@ -239,15 +329,21 @@ fn apply_effect(
 
         if changed {
             commands.entity(entity).remove::<EffectDependency>();
+
             let ctx = EffectContext {
                 signals: signals.reborrow(),
                 entity,
                 commands: UnsafeCell::new(&mut commands),
+                unsafe_world,
             };
 
             effect.run(ctx);
         }
     }
+
+    drop((effects, signals, commands));
+
+    system_state.apply(world);
 }
 
 pub trait WorldExt {
@@ -314,9 +410,9 @@ mod tests {
         let count = world.spawn_signal(0u32).id();
         let memo = world
             .spawn_memo(move |ctx| {
-                let flag = ctx.get::<bool, _>(flag, |a| *a);
-                if flag {
-                    ctx.get::<u32, _>(count, |a| *a).into_signal()
+                let flag = ctx.get::<bool>(flag);
+                if *flag {
+                    (*ctx.get::<u32>(count)).into_signal()
                 } else {
                     0.into_signal()
                 }
@@ -334,5 +430,18 @@ mod tests {
         let world = app.world_mut();
         let effect_dependency = world.entity(memo).get::<EffectDependency>().unwrap();
         assert_eq!(effect_dependency.0.len(), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "can not get `leimi_reactivity::Signal` component by context")]
+    fn test_get_forbidden_component() {
+        let mut app = App::new();
+        app.add_plugins(ReactivityPlugin);
+        let world = app.world_mut();
+        let count = world.spawn_signal(0u32).id();
+        world.spawn_effect(move |ctx| {
+            ctx.get_component::<Signal>(count);
+        });
+        app.update();
     }
 }

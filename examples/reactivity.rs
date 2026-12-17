@@ -24,15 +24,14 @@ struct Count;
 fn setup(world: &mut World) {
     let count = world.spawn_signal(0u32).insert(Count).id();
     let double_count = world
-        .spawn_memo(move |ctx| ctx.get::<u32, _>(count, |v| v * 2).into_signal())
+        .spawn_memo(move |ctx| (*ctx.get::<u32>(count) * 2).into_signal())
         .id();
     let double_count_plus_one = world
-        .spawn_memo(move |ctx| ctx.get::<u32, _>(double_count, |v| v + 1).into_signal())
+        .spawn_memo(move |ctx| (*ctx.get::<u32>(double_count) + 1).into_signal())
         .id();
     world.spawn_effect(move |ctx| {
-        ctx.get::<u32, _>(double_count_plus_one, |v| {
-            println!("value: {}", v);
-        });
+        let value = ctx.get::<u32>(double_count_plus_one);
+        println!("value: {}", value);
     });
 }
 
