@@ -1,21 +1,23 @@
 use std::{thread, time::Duration};
 
-use bevy_app::{App, Startup, Update};
-use bevy_ecs::{component::Component, query::With, system::Query, world::World};
-use leimi::{IntoSignal, ReactivityPlugin, Signal, WorldExt};
+use bevy::{
+    app::{App, Startup, Update},
+    ecs::{component::Component, query::With, system::Query, world::World},
+};
+use leimi::{IntoSignal, LeimiPlugin, Signal, WorldReactivityExt};
 
 fn main() {
-    let mut app = App::new();
-    app.add_plugins(ReactivityPlugin);
-    app.add_systems(Startup, setup);
-    app.add_systems(Update, update_count);
-    app.set_runner(|mut app| {
-        loop {
-            app.update();
-            thread::sleep(Duration::from_secs(1));
-        }
-    });
-    app.run();
+    App::new()
+        .add_plugins(LeimiPlugin)
+        .add_systems(Startup, setup)
+        .add_systems(Update, update_count)
+        .set_runner(|mut app| {
+            loop {
+                app.update();
+                thread::sleep(Duration::from_secs(1));
+            }
+        })
+        .run();
 }
 
 #[derive(Component)]

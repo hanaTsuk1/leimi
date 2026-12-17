@@ -346,7 +346,7 @@ fn apply_effect(world: &mut World, system_state: &mut SystemState<ApplyEffectPar
     system_state.apply(world);
 }
 
-pub trait WorldExt {
+pub trait WorldReactivityExt {
     fn spawn_signal(&mut self, value: impl SignalValue) -> EntityWorldMut<'_>;
 
     fn spawn_effect(
@@ -360,7 +360,7 @@ pub trait WorldExt {
     ) -> EntityWorldMut<'_>;
 }
 
-impl WorldExt for World {
+impl WorldReactivityExt for World {
     fn spawn_signal(&mut self, value: impl SignalValue) -> EntityWorldMut<'_> {
         self.spawn(Signal(Box::new(value)))
     }

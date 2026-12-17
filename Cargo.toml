@@ -8,8 +8,8 @@ resolver = "3"
 members = ["crates/*"]
 
 [dependencies]
+bevy_app = "0.20.1"
 leimi_reactivity = { path = "crates/leimi_reactivity"}
 
 [dev-dependencies]
-bevy_ecs = "0.20.1"
-bevy_app = "0.20.1"
+bevy = { version = "0.20.1", default-features = false, features = ["ui"] }
