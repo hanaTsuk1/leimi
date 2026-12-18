@@ -1,0 +1,29 @@
+[tools]
+prek = "latest"
+
+[hooks]
+postinstall = "prek install"
+
+[tasks.fmt]
+description = "Format Rust code"
+run = "cargo fmt"
+
+[tasks.fmt-check]
+description = "Check Rust formatting"
+run = "cargo fmt --check"
+
+[tasks.lint]
+description = "Run Clippy"
+run = "cargo clippy --workspace --all-targets --all-features -- -D warnings"
+
+[tasks.lint-fix]
+description = "Fix Clippy suggestions"
+run = "cargo clippy --workspace --fix --allow-dirty --allow-staged --all-targets --all-features"
+
+[tasks.test]
+description = "Run tests"
+run = "cargo test --workspace --all-features"
+
+[tasks.check]
+description = "Run all checks"
+run = [{ task = "fmt-check" }, { task = "lint" }, { task = "test" }]
