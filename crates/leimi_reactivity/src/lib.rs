@@ -257,43 +257,43 @@ type ApplyMemoParams = (
 );
 
 fn apply_memo(world: &mut World, system_state: &mut SystemState<ApplyMemoParams>) {
-    let unsafe_world = world.as_unsafe_world_cell();
-    let (memo_order, mut memos, mut signals, mut commands) =
-        unsafe { system_state.get_unchecked(unsafe_world).unwrap() };
+    {
+        let unsafe_world = world.as_unsafe_world_cell();
+        let (memo_order, mut memos, mut signals, mut commands) =
+            unsafe { system_state.get_unchecked(unsafe_world).unwrap() };
 
-    let mut order_memos = memos.iter_many_mut(&memo_order.0).matched();
+        let mut order_memos = memos.iter_many_mut(&memo_order.0).matched();
 
-    while let Some((entity, mut memo, effect_dependency)) = order_memos.fetch_next() {
-        let changed = if let Some(effect_dependency) = effect_dependency {
-            effect_dependency.0.iter().any(|&entity| {
-                signals
-                    .get_mut(entity)
-                    .expect("failed to find signal associated with memo")
-                    .is_changed()
-            })
-        } else {
-            true
-        };
-
-        if changed {
-            commands.entity(entity).remove::<EffectDependency>();
-
-            let ctx = EffectContext {
-                signals: signals.reborrow(),
-                entity,
-                commands: UnsafeCell::new(&mut commands),
-                unsafe_world,
+        while let Some((entity, mut memo, effect_dependency)) = order_memos.fetch_next() {
+            let changed = if let Some(effect_dependency) = effect_dependency {
+                effect_dependency.0.iter().any(|&entity| {
+                    signals
+                        .get_mut(entity)
+                        .expect("failed to find signal associated with memo")
+                        .is_changed()
+                })
+            } else {
+                true
             };
 
-            let value = memo.run(ctx);
+            if changed {
+                commands.entity(entity).remove::<EffectDependency>();
 
-            if let Ok(mut signal) = signals.get_mut(entity) {
-                *signal = value;
+                let ctx = EffectContext {
+                    signals: signals.reborrow(),
+                    entity,
+                    commands: UnsafeCell::new(&mut commands),
+                    unsafe_world,
+                };
+
+                let value = memo.run(ctx);
+
+                if let Ok(mut signal) = signals.get_mut(entity) {
+                    *signal = value;
+                }
             }
         }
     }
-
-    drop((memo_order, memos, signals, commands));
 
     system_state.apply(world);
 }
@@ -312,37 +312,37 @@ type ApplyEffectParams = (
 );
 
 fn apply_effect(world: &mut World, system_state: &mut SystemState<ApplyEffectParams>) {
-    let unsafe_world = world.as_unsafe_world_cell();
-    let (mut effects, mut signals, mut commands) =
-        unsafe { system_state.get_unchecked(unsafe_world).unwrap() };
+    {
+        let unsafe_world = world.as_unsafe_world_cell();
+        let (mut effects, mut signals, mut commands) =
+            unsafe { system_state.get_unchecked(unsafe_world).unwrap() };
 
-    for (entity, mut effect, effect_dependency) in &mut effects {
-        let changed = if let Some(effect_dependency) = effect_dependency {
-            effect_dependency.0.iter().any(|&entity| {
-                signals
-                    .get_mut(entity)
-                    .expect("failed to find signal associated with effect")
-                    .is_changed()
-            })
-        } else {
-            true
-        };
-
-        if changed {
-            commands.entity(entity).remove::<EffectDependency>();
-
-            let ctx = EffectContext {
-                signals: signals.reborrow(),
-                entity,
-                commands: UnsafeCell::new(&mut commands),
-                unsafe_world,
+        for (entity, mut effect, effect_dependency) in &mut effects {
+            let changed = if let Some(effect_dependency) = effect_dependency {
+                effect_dependency.0.iter().any(|&entity| {
+                    signals
+                        .get_mut(entity)
+                        .expect("failed to find signal associated with effect")
+                        .is_changed()
+                })
+            } else {
+                true
             };
 
-            effect.run(ctx);
+            if changed {
+                commands.entity(entity).remove::<EffectDependency>();
+
+                let ctx = EffectContext {
+                    signals: signals.reborrow(),
+                    entity,
+                    commands: UnsafeCell::new(&mut commands),
+                    unsafe_world,
+                };
+
+                effect.run(ctx);
+            }
         }
     }
-
-    drop((effects, signals, commands));
 
     system_state.apply(world);
 }
