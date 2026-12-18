@@ -4,7 +4,7 @@ use std::{
     ops::{Deref, DerefMut},
 };
 
-use bevy_app::{App, Plugin, PostUpdate};
+use bevy_app::{App, MainScheduleOrder, Plugin, SpawnScene};
 use bevy_ecs::{
     change_detection::DetectChanges,
     component::{Component, Mutable},
@@ -12,7 +12,7 @@ use bevy_ecs::{
     lifecycle::HookContext,
     relationship::RelationshipSourceCollection,
     resource::Resource,
-    schedule::IntoScheduleConfigs,
+    schedule::{IntoScheduleConfigs, ScheduleLabel},
     system::{Commands, Query, Res, SystemState},
     world::{DeferredWorld, EntityWorldMut, Mut, World, unsafe_world_cell::UnsafeWorldCell},
 };
@@ -462,16 +462,52 @@ impl Owner {
 
 pub struct ReactivityPlugin;
 
+/// The schedule in which reactive memos and effects are applied.
+///
+/// It runs after [`SpawnScene`] and before `PostUpdate`, so changes from
+/// effects are visible to UI systems and rendering in the same frame.
+#[derive(ScheduleLabel, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ReactivitySchedule;
+
 impl Plugin for ReactivityPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<MemoOrder>()
-            .add_systems(PostUpdate, (apply_memo, apply_effect).chain());
+            .init_schedule(ReactivitySchedule)
+            .add_systems(ReactivitySchedule, (apply_memo, apply_effect).chain());
+        app.world_mut()
+            .resource_mut::<MainScheduleOrder>()
+            .insert_after(SpawnScene, ReactivitySchedule);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy_app::{PostUpdate, Update};
+    use bevy_ecs::system::ResMut;
+
+    #[derive(Resource, Default)]
+    struct Order(Vec<&'static str>);
+
+    #[test]
+    fn reactivity_runs_between_update_and_post_update() {
+        let mut app = App::new();
+        app.add_plugins(ReactivityPlugin).init_resource::<Order>();
+        app.add_systems(Update, |mut order: ResMut<Order>| order.0.push("update"));
+        app.add_systems(ReactivitySchedule, |mut order: ResMut<Order>| {
+            order.0.push("reactive")
+        });
+        app.add_systems(PostUpdate, |mut order: ResMut<Order>| {
+            order.0.push("post_update")
+        });
+
+        app.update();
+
+        assert_eq!(
+            app.world().resource::<Order>().0,
+            ["update", "reactive", "post_update"]
+        );
+    }
 
     #[test]
     fn test_conditional_memo() {
