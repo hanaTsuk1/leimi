@@ -1,6 +1,7 @@
 use bevy_app::{App, Plugin};
 
 pub use leimi_reactivity::*;
+pub use leimi_view::*;
 
 pub struct LeimiPlugin;
 

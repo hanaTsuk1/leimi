@@ -10,6 +10,7 @@ members = ["crates/*"]
 [dependencies]
 bevy_app = "0.20.1"
 leimi_reactivity = { path = "crates/leimi_reactivity"}
+leimi_view = { path = "crates/leimi_view" }
 
 [dev-dependencies]
 bevy = { version = "0.20.1", default-features = false, features = ["ui"] }

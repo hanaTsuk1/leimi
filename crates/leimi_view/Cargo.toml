@@ -4,3 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+bevy_app = "0.20.1"
+bevy_asset = "0.20.1"
+bevy_ecs = "0.20.1"
+bevy_scene = "0.20.1"
+leimi_reactivity = { path = "../leimi_reactivity" }

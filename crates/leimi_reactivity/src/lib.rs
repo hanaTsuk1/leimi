@@ -17,6 +17,10 @@ use bevy_ecs::{
     world::{DeferredWorld, EntityWorldMut, Mut, World, unsafe_world_cell::UnsafeWorldCell},
 };
 
+mod handle;
+
+pub use handle::*;
+
 pub trait SignalValue: Any + Send + Sync {}
 
 impl<T: Any + Send + Sync> SignalValue for T {}
@@ -368,10 +372,7 @@ pub trait WorldReactivityExt {
 impl WorldReactivityExt for World {
     fn spawn_signal(&mut self, value: impl SignalValue, owner: Entity) -> EntityWorldMut<'_> {
         let entity = self.spawn(Signal(Box::new(value))).id();
-        self.entity_mut(owner)
-            .modify_component(|owner: &mut Owner| {
-                owner.signals.push(entity);
-            });
+        register_owned(self, owner, entity, OwnedKind::Signal);
         self.entity_mut(entity)
     }
 
@@ -381,10 +382,7 @@ impl WorldReactivityExt for World {
         owner: Entity,
     ) -> EntityWorldMut<'_> {
         let entity = self.spawn(Effect(FunctionEffect::new(Box::new(cb)))).id();
-        self.entity_mut(owner)
-            .modify_component(|owner: &mut Owner| {
-                owner.effects.push(entity);
-            });
+        register_owned(self, owner, entity, OwnedKind::Effect);
         self.entity_mut(entity)
     }
 
@@ -400,16 +398,36 @@ impl WorldReactivityExt for World {
             memo_order.0.push(entity);
             entity
         });
-        self.entity_mut(owner)
-            .modify_component(|owner: &mut Owner| {
-                owner.memos.push(entity);
-            });
+        register_owned(self, owner, entity, OwnedKind::Memo);
         self.entity_mut(entity)
     }
 
     fn spawn_owner(&mut self) -> EntityWorldMut<'_> {
         self.spawn(Owner::default())
     }
+}
+
+enum OwnedKind {
+    Signal,
+    Memo,
+    Effect,
+}
+
+fn register_owned(world: &mut World, owner: Entity, entity: Entity, kind: OwnedKind) {
+    let push = |owner: &mut Owner| match kind {
+        OwnedKind::Signal => owner.signals.push(entity),
+        OwnedKind::Memo => owner.memos.push(entity),
+        OwnedKind::Effect => owner.effects.push(entity),
+    };
+    world
+        .entity_mut(owner)
+        .entry::<Owner>()
+        .and_modify(|mut owner| push(&mut owner))
+        .or_insert_with(|| {
+            let mut owner = Owner::default();
+            push(&mut owner);
+            owner
+        });
 }
 
 #[derive(Component, Default)]
