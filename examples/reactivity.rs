@@ -24,17 +24,24 @@ fn main() {
 struct Count;
 
 fn setup(world: &mut World) {
-    let count = world.spawn_signal(0u32).insert(Count).id();
+    let owner = world.spawn_owner().id();
+    let count = world.spawn_signal(0u32, owner).insert(Count).id();
     let double_count = world
-        .spawn_memo(move |ctx| (*ctx.get::<u32>(count) * 2).into_signal())
+        .spawn_memo(move |ctx| (*ctx.get::<u32>(count) * 2).into_signal(), owner)
         .id();
     let double_count_plus_one = world
-        .spawn_memo(move |ctx| (*ctx.get::<u32>(double_count) + 1).into_signal())
+        .spawn_memo(
+            move |ctx| (*ctx.get::<u32>(double_count) + 1).into_signal(),
+            owner,
+        )
         .id();
-    world.spawn_effect(move |ctx| {
-        let value = ctx.get::<u32>(double_count_plus_one);
-        println!("value: {}", value);
-    });
+    world.spawn_effect(
+        move |ctx| {
+            let value = ctx.get::<u32>(double_count_plus_one);
+            println!("value: {}", value);
+        },
+        owner,
+    );
 }
 
 fn update_count(counts: Query<&mut Signal, With<Count>>) {

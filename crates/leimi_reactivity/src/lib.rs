@@ -9,11 +9,12 @@ use bevy_ecs::{
     change_detection::DetectChanges,
     component::{Component, Mutable},
     entity::{Entity, EntityHashSet},
+    lifecycle::HookContext,
     relationship::RelationshipSourceCollection,
     resource::Resource,
     schedule::IntoScheduleConfigs,
     system::{Commands, Query, Res, SystemState},
-    world::{EntityWorldMut, Mut, World, unsafe_world_cell::UnsafeWorldCell},
+    world::{DeferredWorld, EntityWorldMut, Mut, World, unsafe_world_cell::UnsafeWorldCell},
 };
 
 pub trait SignalValue: Any + Send + Sync {}
@@ -347,34 +348,50 @@ fn apply_effect(world: &mut World, system_state: &mut SystemState<ApplyEffectPar
 }
 
 pub trait WorldReactivityExt {
-    fn spawn_signal(&mut self, value: impl SignalValue) -> EntityWorldMut<'_>;
+    fn spawn_signal(&mut self, value: impl SignalValue, owner: Entity) -> EntityWorldMut<'_>;
 
     fn spawn_effect(
         &mut self,
         cb: impl FnMut(EffectContext) + Send + Sync + 'static,
+        owner: Entity,
     ) -> EntityWorldMut<'_>;
 
     fn spawn_memo(
         &mut self,
         cb: impl (FnMut(EffectContext) -> Signal) + Send + Sync + 'static,
+        owner: Entity,
     ) -> EntityWorldMut<'_>;
+
+    fn spawn_owner(&mut self) -> EntityWorldMut<'_>;
 }
 
 impl WorldReactivityExt for World {
-    fn spawn_signal(&mut self, value: impl SignalValue) -> EntityWorldMut<'_> {
-        self.spawn(Signal(Box::new(value)))
+    fn spawn_signal(&mut self, value: impl SignalValue, owner: Entity) -> EntityWorldMut<'_> {
+        let entity = self.spawn(Signal(Box::new(value))).id();
+        self.entity_mut(owner)
+            .modify_component(|owner: &mut Owner| {
+                owner.signals.push(entity);
+            });
+        self.entity_mut(entity)
     }
 
     fn spawn_effect(
         &mut self,
         cb: impl FnMut(EffectContext) + Send + Sync + 'static,
+        owner: Entity,
     ) -> EntityWorldMut<'_> {
-        self.spawn(Effect(FunctionEffect::new(Box::new(cb))))
+        let entity = self.spawn(Effect(FunctionEffect::new(Box::new(cb)))).id();
+        self.entity_mut(owner)
+            .modify_component(|owner: &mut Owner| {
+                owner.effects.push(entity);
+            });
+        self.entity_mut(entity)
     }
 
     fn spawn_memo(
         &mut self,
         cb: impl (FnMut(EffectContext) -> Signal) + Send + Sync + 'static,
+        owner: Entity,
     ) -> EntityWorldMut<'_> {
         let entity = self.resource_scope(|world, mut memo_order: Mut<MemoOrder>| {
             let entity = world
@@ -383,8 +400,45 @@ impl WorldReactivityExt for World {
             memo_order.0.push(entity);
             entity
         });
-
+        self.entity_mut(owner)
+            .modify_component(|owner: &mut Owner| {
+                owner.memos.push(entity);
+            });
         self.entity_mut(entity)
+    }
+
+    fn spawn_owner(&mut self) -> EntityWorldMut<'_> {
+        self.spawn(Owner::default())
+    }
+}
+
+#[derive(Component, Default)]
+#[component(on_despawn)]
+struct Owner {
+    signals: Vec<Entity>,
+    memos: Vec<Entity>,
+    effects: Vec<Entity>,
+}
+
+impl Owner {
+    fn on_despawn(mut world: DeferredWorld, component_hook: HookContext) {
+        let (entities, mut commands) = world.entities_and_commands();
+
+        let owner = entities
+            .get(component_hook.entity)
+            .unwrap()
+            .get::<Owner>()
+            .unwrap();
+
+        for signal in &owner.signals {
+            commands.entity(*signal).despawn();
+        }
+        for memo in &owner.memos {
+            commands.entity(*memo).despawn();
+        }
+        for effect in &owner.effects {
+            commands.entity(*effect).despawn();
+        }
     }
 }
 
@@ -406,17 +460,21 @@ mod tests {
         let mut app = App::new();
         app.add_plugins(ReactivityPlugin);
         let world = app.world_mut();
-        let flag = world.spawn_signal(true).id();
-        let count = world.spawn_signal(0u32).id();
+        let owner = world.spawn_owner().id();
+        let flag = world.spawn_signal(true, owner).id();
+        let count = world.spawn_signal(0u32, owner).id();
         let memo = world
-            .spawn_memo(move |ctx| {
-                let flag = ctx.get::<bool>(flag);
-                if *flag {
-                    (*ctx.get::<u32>(count)).into_signal()
-                } else {
-                    0.into_signal()
-                }
-            })
+            .spawn_memo(
+                move |ctx| {
+                    let flag = ctx.get::<bool>(flag);
+                    if *flag {
+                        (*ctx.get::<u32>(count)).into_signal()
+                    } else {
+                        0u32.into_signal()
+                    }
+                },
+                owner,
+            )
             .id();
         app.update();
         let world = app.world_mut();
@@ -438,10 +496,42 @@ mod tests {
         let mut app = App::new();
         app.add_plugins(ReactivityPlugin);
         let world = app.world_mut();
-        let count = world.spawn_signal(0u32).id();
-        world.spawn_effect(move |ctx| {
-            ctx.get_component::<Signal>(count);
-        });
+        let owner = world.spawn_owner().id();
+        let count = world.spawn_signal(0u32, owner).id();
+        world.spawn_effect(
+            move |ctx| {
+                ctx.get_component::<Signal>(count);
+            },
+            owner,
+        );
         app.update();
+    }
+
+    #[test]
+    fn test_despawn_owner() {
+        let mut app = App::new();
+        app.add_plugins(ReactivityPlugin);
+        let world = app.world_mut();
+        let owner = world.spawn_owner().id();
+        let count = world.spawn_signal(0u32, owner).id();
+        let memo = world
+            .spawn_memo(move |ctx| (*ctx.get::<u32>(count)).into_signal(), owner)
+            .id();
+        world.spawn_effect(
+            move |ctx| {
+                ctx.get::<u32>(memo);
+            },
+            owner,
+        );
+        let world = app.world_mut();
+        assert_eq!(world.query::<&Signal>().iter(world).count(), 2);
+        assert_eq!(world.query::<&Memo>().iter(world).count(), 1);
+        assert_eq!(world.query::<&Effect>().iter(world).count(), 1);
+
+        world.entity_mut(owner).despawn();
+        world.flush();
+        assert_eq!(world.query::<&Signal>().iter(world).count(), 0);
+        assert_eq!(world.query::<&Memo>().iter(world).count(), 0);
+        assert_eq!(world.query::<&Effect>().iter(world).count(), 0);
     }
 }
