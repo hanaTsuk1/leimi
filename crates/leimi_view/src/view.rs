@@ -1,4 +1,4 @@
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{cell::RefCell, sync::Arc};
 
 use bevy_ecs::{component::Component, entity::Entity, error::BevyError, world::World};
 use bevy_scene::{EntityWorldMutSceneExt, Scene, SceneList, SpawnSceneError, WorldSceneExt};
@@ -80,7 +80,7 @@ impl ViewBuilder {
 }
 
 thread_local! {
-    static CURRENT_VIEW_BUILDER: RefCell<Option<Rc<RefCell<ViewBuilder>>>> =
+    static CURRENT_VIEW_BUILDER: RefCell<Option<ViewBuilder>> =
         const { RefCell::new(None) };
 }
 
@@ -94,7 +94,7 @@ impl Drop for ViewBuilderGuard {
     }
 }
 
-fn enter_view_builder(builder: Rc<RefCell<ViewBuilder>>) -> ViewBuilderGuard {
+fn enter_view_builder(builder: ViewBuilder) -> ViewBuilderGuard {
     CURRENT_VIEW_BUILDER.with(|slot| {
         let mut slot = slot.borrow_mut();
         assert!(
@@ -108,12 +108,11 @@ fn enter_view_builder(builder: Rc<RefCell<ViewBuilder>>) -> ViewBuilderGuard {
 
 fn with_current_builder<R>(function: impl FnOnce(&mut ViewBuilder) -> R) -> R {
     CURRENT_VIEW_BUILDER.with(|slot| {
+        let mut slot = slot.borrow_mut();
         let builder = slot
-            .borrow()
-            .clone()
+            .as_mut()
             .expect("view builder is not active; call this inside a view recipe");
-        let mut builder = builder.borrow_mut();
-        function(&mut builder)
+        function(builder)
     })
 }
 
@@ -195,14 +194,13 @@ impl ViewDef {
     }
 
     fn spawn(&self, world: &mut World) -> Result<ViewInstance, SpawnSceneError> {
-        let builder = Rc::new(RefCell::new(ViewBuilder::default()));
-        let target = {
-            let _guard = enter_view_builder(builder.clone());
-            (self.build)()
-        };
-        let mut builder = match Rc::try_unwrap(builder) {
-            Ok(builder) => builder.into_inner(),
-            Err(_) => panic!("view builder is still referenced after the recipe returned"),
+        let (target, mut builder) = {
+            let _guard = enter_view_builder(ViewBuilder::default());
+            let target = (self.build)();
+            let builder = CURRENT_VIEW_BUILDER
+                .with(|slot| slot.borrow_mut().take())
+                .expect("view builder disappeared during recipe");
+            (target, builder)
         };
 
         match target {
