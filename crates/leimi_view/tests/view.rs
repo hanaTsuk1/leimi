@@ -7,11 +7,12 @@ use bevy_ecs::{
     entity::Entity,
     hierarchy::Children,
     query::{With, Without},
+    system::RunSystemOnce,
     world::World,
 };
 use bevy_scene::{ScenePlugin, bsn, bsn_list};
 use leimi_reactivity::{Effect, Memo, ReactivityPlugin, Signal, SignalHandle};
-use leimi_view::{BindNode, NodeHandle, View};
+use leimi_view::{BindNode, NodeHandle, View, ViewDef, ViewInstance};
 
 #[derive(Component, Default, Clone, Debug, PartialEq)]
 struct Label(String);
@@ -27,8 +28,8 @@ fn setup_app() -> App {
     app
 }
 
-fn build_view(signal_handles: Option<Arc<Mutex<Vec<SignalHandle<u32>>>>>) -> View {
-    View::new(move |builder| {
+fn build_view(signal_handles: Option<Arc<Mutex<Vec<SignalHandle<u32>>>>>) -> ViewDef {
+    ViewDef::new(move |builder| {
         let count = builder.signal(0u32);
         if let Some(handles) = &signal_handles {
             handles.lock().unwrap().push(count.clone());
@@ -60,8 +61,8 @@ fn build_view(signal_handles: Option<Arc<Mutex<Vec<SignalHandle<u32>>>>>) -> Vie
     })
 }
 
-fn build_list_view(signal_handles: Option<Arc<Mutex<Vec<SignalHandle<u32>>>>>) -> View {
-    View::new_scene_list(move |builder| {
+fn build_list_view(signal_handles: Option<Arc<Mutex<Vec<SignalHandle<u32>>>>>) -> ViewDef {
+    ViewDef::new_scene_list(move |builder| {
         let count = builder.signal(0u32);
         if let Some(handles) = &signal_handles {
             handles.lock().unwrap().push(count.clone());
@@ -130,7 +131,7 @@ fn view_creates_state_only_when_spawned() {
         let world = app.world_mut();
         assert_eq!(component_counts(world), (0, 0, 0));
 
-        let instance = view.spawn(world).unwrap();
+        let instance: ViewInstance = world.run_system_once(view.spawn()).unwrap();
         let root = instance.root().unwrap();
         assert_eq!(component_counts(world), (1, 1, 1));
         assert_eq!(label_of(world, root), "init");
@@ -177,8 +178,10 @@ fn each_spawn_has_independent_state_and_cleans_up() {
 
     let (root_a, root_b) = {
         let world = app.world_mut();
-        let root_a = view.spawn(world).unwrap().root().unwrap();
-        let root_b = view.spawn(world).unwrap().root().unwrap();
+        let instance_a: ViewInstance = world.run_system_once(view.spawn()).unwrap();
+        let instance_b: ViewInstance = world.run_system_once(view.spawn()).unwrap();
+        let root_a = instance_a.root().unwrap();
+        let root_b = instance_b.root().unwrap();
         assert_eq!(component_counts(world), (2, 2, 2));
         (root_a, root_b)
     };
@@ -231,7 +234,7 @@ fn scene_list_uses_hidden_owner_and_cleans_up() {
 
     let (owner, root_a, root_b) = {
         let world = app.world_mut();
-        let instance = view.spawn(world).unwrap();
+        let instance: ViewInstance = world.run_system_once(view.spawn()).unwrap();
         assert_eq!(instance.roots().len(), 2);
         assert_ne!(instance.owner(), instance.roots()[0]);
         assert_eq!(component_counts(world), (1, 1, 1));

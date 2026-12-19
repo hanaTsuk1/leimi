@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use bevy_ecs::{component::Component, entity::Entity, world::World};
+use bevy_ecs::{component::Component, entity::Entity, error::BevyError, world::World};
 use bevy_scene::{EntityWorldMutSceneExt, Scene, SceneList, SpawnSceneError, WorldSceneExt};
 use leimi_reactivity::{EffectContext, IntoSignal, SignalHandle, SignalValue, WorldReactivityExt};
 
@@ -20,7 +20,7 @@ struct ViewRootOf(Entity);
 #[relationship_target(relationship = ViewRootOf, linked_spawn)]
 struct ViewRoots(Vec<Entity>);
 
-/// Collects reactive declarations while a [`View`] recipe runs.
+/// Collects reactive declarations while a [`ViewDef`] recipe runs.
 ///
 /// Signals and memos are materialized before the scene is applied, while
 /// effects are materialized after it. Nothing is spawned until the view is
@@ -79,16 +79,36 @@ impl ViewBuilder {
     }
 }
 
+/// A view that can be spawned into a [`World`].
+///
+/// Implement this trait when you want a function signature such as
+/// `fn counter() -> impl View`. The `view!` macro produces a [`ViewDef`],
+/// which implements this trait.
+///
+/// `spawn` returns a system taking `&mut World`. This lets the view be added
+/// to a schedule or queued as a Bevy command:
+///
+/// ```ignore
+/// app.add_systems(Startup, counter_view.spawn());
+/// commands.queue(counter_view().spawn());
+/// world.run_system_once(counter_view.spawn());
+/// ```
+pub trait View: Send + Sync + 'static {
+    fn spawn(
+        &self,
+    ) -> impl FnMut(&mut World) -> Result<ViewInstance, BevyError> + Send + Sync + 'static;
+}
+
 /// A recipe that produces a BSN scene and its reactive state.
 ///
-/// The recipe is run on every [`View::spawn`], which is what makes state
+/// The recipe is run on every [`ViewDef::spawn`], which is what makes state
 /// independent per view instance.
 #[derive(Clone)]
-pub struct View {
+pub struct ViewDef {
     build: Arc<ViewRecipe>,
 }
 
-impl View {
+impl ViewDef {
     pub fn new<F, S>(build: F) -> Self
     where
         F: Fn(&mut ViewBuilder) -> S + Send + Sync + 'static,
@@ -113,8 +133,7 @@ impl View {
         }
     }
 
-    /// Spawns this view, creating its reactive entities and scene now.
-    pub fn spawn(&self, world: &mut World) -> Result<ViewInstance, SpawnSceneError> {
+    fn spawn(&self, world: &mut World) -> Result<ViewInstance, SpawnSceneError> {
         let mut builder = ViewBuilder::default();
         match (self.build)(&mut builder) {
             ViewTarget::Scene(scene) => {
@@ -154,6 +173,40 @@ impl View {
                 builder.materialize_effects(world, owner);
                 Ok(ViewInstance { owner, roots })
             }
+        }
+    }
+}
+
+impl View for ViewDef {
+    fn spawn(
+        &self,
+    ) -> impl FnMut(&mut World) -> Result<ViewInstance, BevyError> + Send + Sync + 'static {
+        let view = self.clone();
+        move |world| view.spawn(world).map_err(Into::into)
+    }
+}
+
+/// Allows a view factory function to be used directly as a system.
+///
+/// ```ignore
+/// fn counter() -> impl View { view! { ... } }
+/// app.add_systems(Startup, counter.spawn());
+/// ```
+pub trait SpawnViewSystem {
+    fn spawn(self) -> impl FnMut(&mut World) -> Result<(), BevyError> + Send + Sync + 'static;
+}
+
+impl<F, V> SpawnViewSystem for F
+where
+    F: FnMut() -> V + Send + Sync + 'static,
+    V: View,
+{
+    fn spawn(mut self) -> impl FnMut(&mut World) -> Result<(), BevyError> + Send + Sync + 'static {
+        move |world| {
+            let view = self();
+            let mut spawn = view.spawn();
+            spawn(world)?;
+            Ok(())
         }
     }
 }
