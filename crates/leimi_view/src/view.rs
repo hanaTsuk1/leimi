@@ -1,11 +1,11 @@
-use std::sync::Arc;
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use bevy_ecs::{component::Component, entity::Entity, error::BevyError, world::World};
 use bevy_scene::{EntityWorldMutSceneExt, Scene, SceneList, SpawnSceneError, WorldSceneExt};
 use leimi_reactivity::{EffectContext, IntoSignal, SignalHandle, SignalValue, WorldReactivityExt};
 
 type ReactiveSpawn = Box<dyn FnOnce(&mut World, Entity) + Send + 'static>;
-type ViewRecipe = dyn Fn(&mut ViewBuilder) -> ViewTarget + Send + Sync;
+type ViewRecipe = dyn Fn() -> ViewTarget + Send + Sync;
 
 enum ViewTarget {
     Scene(Box<dyn Scene>),
@@ -79,6 +79,71 @@ impl ViewBuilder {
     }
 }
 
+thread_local! {
+    static CURRENT_VIEW_BUILDER: RefCell<Option<Rc<RefCell<ViewBuilder>>>> =
+        const { RefCell::new(None) };
+}
+
+struct ViewBuilderGuard;
+
+impl Drop for ViewBuilderGuard {
+    fn drop(&mut self) {
+        CURRENT_VIEW_BUILDER.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+fn enter_view_builder(builder: Rc<RefCell<ViewBuilder>>) -> ViewBuilderGuard {
+    CURRENT_VIEW_BUILDER.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        assert!(
+            slot.is_none(),
+            "nested view recipes are not supported; child views should be spawned after the parent recipe"
+        );
+        *slot = Some(builder);
+    });
+    ViewBuilderGuard
+}
+
+fn with_current_builder<R>(function: impl FnOnce(&mut ViewBuilder) -> R) -> R {
+    CURRENT_VIEW_BUILDER.with(|slot| {
+        let builder = slot
+            .borrow()
+            .clone()
+            .expect("view builder is not active; call this inside a view recipe");
+        let mut builder = builder.borrow_mut();
+        function(&mut builder)
+    })
+}
+
+/// Declares a signal and returns its handle.
+///
+/// Must be called while a [`ViewDef`] recipe is running.
+pub fn signal<T: SignalValue>(value: T) -> SignalHandle<T> {
+    with_current_builder(|builder| builder.signal(value))
+}
+
+/// Declares a memo and returns its handle.
+///
+/// Must be called while a [`ViewDef`] recipe is running.
+pub fn memo<T: SignalValue, F>(function: F) -> SignalHandle<T>
+where
+    F: FnMut(EffectContext) -> T + Send + Sync + 'static,
+{
+    with_current_builder(|builder| builder.memo(function))
+}
+
+/// Declares an effect.
+///
+/// Must be called while a [`ViewDef`] recipe is running.
+pub fn effect<F>(function: F)
+where
+    F: FnMut(EffectContext) + Send + Sync + 'static,
+{
+    with_current_builder(|builder| builder.effect(function));
+}
+
 /// A view that can be spawned into a [`World`].
 ///
 /// Implement this trait when you want a function signature such as
@@ -111,31 +176,36 @@ pub struct ViewDef {
 impl ViewDef {
     pub fn new<F, S>(build: F) -> Self
     where
-        F: Fn(&mut ViewBuilder) -> S + Send + Sync + 'static,
+        F: Fn() -> S + Send + Sync + 'static,
         S: Scene + 'static,
     {
         Self {
-            build: Arc::new(move |builder| {
-                ViewTarget::Scene(Box::new(build(builder)) as Box<dyn Scene>)
-            }),
+            build: Arc::new(move || ViewTarget::Scene(Box::new(build()) as Box<dyn Scene>)),
         }
     }
 
     pub fn new_scene_list<F, L>(build: F) -> Self
     where
-        F: Fn(&mut ViewBuilder) -> L + Send + Sync + 'static,
+        F: Fn() -> L + Send + Sync + 'static,
         L: SceneList + 'static,
     {
         Self {
-            build: Arc::new(move |builder| {
-                ViewTarget::SceneList(Box::new(build(builder)) as Box<dyn SceneList>)
-            }),
+            build: Arc::new(move || ViewTarget::SceneList(Box::new(build()) as Box<dyn SceneList>)),
         }
     }
 
     fn spawn(&self, world: &mut World) -> Result<ViewInstance, SpawnSceneError> {
-        let mut builder = ViewBuilder::default();
-        match (self.build)(&mut builder) {
+        let builder = Rc::new(RefCell::new(ViewBuilder::default()));
+        let target = {
+            let _guard = enter_view_builder(builder.clone());
+            (self.build)()
+        };
+        let mut builder = match Rc::try_unwrap(builder) {
+            Ok(builder) => builder.into_inner(),
+            Err(_) => panic!("view builder is still referenced after the recipe returned"),
+        };
+
+        match target {
             ViewTarget::Scene(scene) => {
                 let root = world.spawn_empty().id();
 

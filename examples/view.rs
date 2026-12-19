@@ -8,7 +8,7 @@ use bevy::{
     ui::{FlexDirection, Node, UiRect, px, widget::Text},
     ui_widgets::Button,
 };
-use leimi::{LeimiPlugin, Signal, SpawnViewSystem, View, view};
+use leimi::{LeimiPlugin, Signal, SpawnViewSystem, View, effect, signal, view};
 
 fn main() {
     App::new()

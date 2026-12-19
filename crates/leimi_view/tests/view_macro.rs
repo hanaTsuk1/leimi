@@ -12,7 +12,7 @@ use bevy_ecs::{
 };
 use bevy_scene::{ScenePlugin, bsn, bsn_list, on};
 use leimi_reactivity::{Effect, Memo, ReactivityPlugin, Signal};
-use leimi_view::{BindNode, View, ViewInstance, view};
+use leimi_view::{BindNode, View, ViewInstance, effect, memo, signal, view};
 
 #[derive(Component, Default, Clone, Debug, PartialEq)]
 struct Label(String);

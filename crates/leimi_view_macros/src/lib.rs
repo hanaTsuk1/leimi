@@ -74,10 +74,9 @@ fn expand_view(input: TokenStream2) -> syn::Result<TokenStream2> {
         })
         .collect::<Vec<_>>();
 
-    let builder = Ident::new("__leimi_view_builder", Span::call_site());
     let mut handles_in_scope = node_names.clone();
     for statement in &mut statements {
-        rewrite_dsl_statement(statement, &builder, &mut handles_in_scope)?;
+        rewrite_dsl_statement(statement, &mut handles_in_scope)?;
     }
 
     scene_macro.tokens = rewrite_bsn_tokens(
@@ -106,7 +105,7 @@ fn expand_view(input: TokenStream2) -> syn::Result<TokenStream2> {
     };
 
     Ok(quote! {
-        #constructor(move |#builder| {
+        #constructor(move || {
             #handle_declarations
             #(#statements)*
             #final_expression
@@ -116,7 +115,6 @@ fn expand_view(input: TokenStream2) -> syn::Result<TokenStream2> {
 
 fn rewrite_dsl_statement(
     statement: &mut Stmt,
-    builder: &Ident,
     handles_in_scope: &mut Vec<Ident>,
 ) -> syn::Result<()> {
     match statement {
@@ -140,14 +138,12 @@ fn rewrite_dsl_statement(
                 }
                 return Ok(());
             }
-            let Expr::Call(call) = &*init.expr else {
-                return Ok(());
-            };
-            let mut args = call.args.clone();
             if method == "memo" {
-                wrap_first_closure(&mut args, handles_in_scope)?;
+                let Expr::Call(call) = &mut *init.expr else {
+                    return Ok(());
+                };
+                wrap_first_closure(&mut call.args, handles_in_scope)?;
             }
-            init.expr = syn::parse2(quote! { #builder.#method(#args) })?;
             if let Some(name) = local_name {
                 remove_handle(handles_in_scope, &name);
                 handles_in_scope.push(name);
@@ -163,9 +159,7 @@ fn rewrite_dsl_statement(
             let Expr::Call(call) = expression else {
                 return Ok(());
             };
-            let mut args = call.args.clone();
-            wrap_first_closure(&mut args, handles_in_scope)?;
-            *expression = syn::parse2(quote! { #builder.#method(#args) })?;
+            wrap_first_closure(&mut call.args, handles_in_scope)?;
         }
         _ => {}
     }

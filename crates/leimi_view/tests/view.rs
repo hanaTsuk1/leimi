@@ -12,7 +12,7 @@ use bevy_ecs::{
 };
 use bevy_scene::{ScenePlugin, bsn, bsn_list};
 use leimi_reactivity::{Effect, Memo, ReactivityPlugin, Signal, SignalHandle};
-use leimi_view::{BindNode, NodeHandle, View, ViewDef, ViewInstance};
+use leimi_view::{BindNode, NodeHandle, View, ViewDef, ViewInstance, effect, memo, signal};
 
 #[derive(Component, Default, Clone, Debug, PartialEq)]
 struct Label(String);
@@ -29,18 +29,18 @@ fn setup_app() -> App {
 }
 
 fn build_view(signal_handles: Option<Arc<Mutex<Vec<SignalHandle<u32>>>>>) -> ViewDef {
-    ViewDef::new(move |builder| {
-        let count = builder.signal(0u32);
+    ViewDef::new(move || {
+        let count = signal(0u32);
         if let Some(handles) = &signal_handles {
             handles.lock().unwrap().push(count.clone());
         }
-        let doubled = builder.memo(move |ctx| *count.get(&ctx) * 2);
+        let doubled = memo(move |ctx| *count.get(&ctx) * 2);
 
         let text = NodeHandle::new();
         let text_for_effect = text.clone();
         let text_for_scene = text.clone();
 
-        builder.effect(move |mut ctx| {
+        effect(move |mut ctx| {
             let value = *doubled.get(&ctx);
             ctx.set_component::<Label>(text_for_effect.get_entity(), |label| {
                 label.0 = format!("{value}");
@@ -62,18 +62,18 @@ fn build_view(signal_handles: Option<Arc<Mutex<Vec<SignalHandle<u32>>>>>) -> Vie
 }
 
 fn build_list_view(signal_handles: Option<Arc<Mutex<Vec<SignalHandle<u32>>>>>) -> ViewDef {
-    ViewDef::new_scene_list(move |builder| {
-        let count = builder.signal(0u32);
+    ViewDef::new_scene_list(move || {
+        let count = signal(0u32);
         if let Some(handles) = &signal_handles {
             handles.lock().unwrap().push(count.clone());
         }
-        let doubled = builder.memo(move |ctx| *count.get(&ctx) * 2);
+        let doubled = memo(move |ctx| *count.get(&ctx) * 2);
 
         let text = NodeHandle::new();
         let text_for_effect = text.clone();
         let text_for_scene = text.clone();
 
-        builder.effect(move |mut ctx| {
+        effect(move |mut ctx| {
             let value = *doubled.get(&ctx);
             ctx.set_component::<Label>(text_for_effect.get_entity(), |label| {
                 label.0 = format!("{value}");
