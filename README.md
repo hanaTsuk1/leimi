@@ -8,6 +8,7 @@
 - 用 Bevy 自带的 `bsn!` / `bsn_list!` 描述场景
 - `view!` 把响应式声明和 BSN 场景组合在一起
 - 用 `>child()` 在 view 中嵌套其他 view
+- 用 `if` / `else if` / `else` 条件渲染子项
 
 ## 使用
 
@@ -66,6 +67,34 @@ fn main() {
         .run();
 }
 ```
+
+
+## 条件渲染
+
+```rust
+fn panel(show: SignalHandle<bool>) -> impl View {
+    view! {
+        bsn! {
+            #root
+            Children [
+                #title
+                Label("title")
+                --
+                if show {
+                    >panel_content()
+                } else {
+                    >placeholder()
+                }
+                --
+                #tail
+                Label("tail")
+            ]
+        }
+    }
+}
+```
+
+条件可以是普通 `bool`、`SignalHandle<bool>`（包括 memo），或 `|ctx| -> bool` 闭包
 
 ## view! 和 bsn! 结合
 

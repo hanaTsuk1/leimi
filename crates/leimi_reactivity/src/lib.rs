@@ -12,7 +12,7 @@ use bevy_ecs::{
     lifecycle::HookContext,
     relationship::RelationshipSourceCollection,
     resource::Resource,
-    schedule::{IntoScheduleConfigs, ScheduleLabel},
+    schedule::{IntoScheduleConfigs, ScheduleLabel, SystemSet},
     system::{Commands, Query, Res, SystemState},
     world::{DeferredWorld, EntityWorldMut, Mut, World, unsafe_world_cell::UnsafeWorldCell},
 };
@@ -105,6 +105,7 @@ impl FunctionEffect {
 }
 
 #[derive(Component)]
+#[component(on_despawn = on_despawn_memo)]
 pub struct Memo(FunctionMemo);
 
 impl Deref for Memo {
@@ -118,6 +119,12 @@ impl Deref for Memo {
 impl DerefMut for Memo {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.0
+    }
+}
+
+fn on_despawn_memo(mut world: DeferredWorld, context: HookContext) {
+    if let Some(mut memo_order) = world.get_resource_mut::<MemoOrder>() {
+        memo_order.0.retain(|entity| *entity != context.entity);
     }
 }
 
@@ -460,6 +467,14 @@ impl Owner {
     }
 }
 
+/// System set for memo recomputation.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ApplyMemoSet;
+
+/// System set for effect execution.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ApplyEffectSet;
+
 pub struct ReactivityPlugin;
 
 /// The schedule in which reactive memos and effects are applied.
@@ -473,7 +488,14 @@ impl Plugin for ReactivityPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<MemoOrder>()
             .init_schedule(ReactivitySchedule)
-            .add_systems(ReactivitySchedule, (apply_memo, apply_effect).chain());
+            .configure_sets(ReactivitySchedule, (ApplyMemoSet, ApplyEffectSet).chain())
+            .add_systems(
+                ReactivitySchedule,
+                (
+                    apply_memo.in_set(ApplyMemoSet),
+                    apply_effect.in_set(ApplyEffectSet),
+                ),
+            );
         app.world_mut()
             .resource_mut::<MainScheduleOrder>()
             .insert_after(SpawnScene, ReactivitySchedule);
@@ -587,5 +609,6 @@ mod tests {
         assert_eq!(world.query::<&Signal>().iter(world).count(), 0);
         assert_eq!(world.query::<&Memo>().iter(world).count(), 0);
         assert_eq!(world.query::<&Effect>().iter(world).count(), 0);
+        assert!(world.resource::<MemoOrder>().0.is_empty());
     }
 }

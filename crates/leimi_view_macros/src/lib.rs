@@ -4,7 +4,7 @@ use proc_macro::TokenStream;
 use proc_macro2::{Delimiter, Group, Ident, Span, TokenStream as TokenStream2, TokenTree};
 use quote::{quote, quote_spanned};
 use syn::{
-    Block, Expr, Pat, Stmt, Token,
+    Attribute, Block, Expr, Pat, Stmt, Token,
     parse::Parser,
     punctuated::Punctuated,
     spanned::Spanned,
@@ -21,6 +21,11 @@ use syn::{
 /// Every `>child_view(args)` entry collects a child view and inserts a
 /// `SubViewIndex` marker on the current entity. The child view is spawned into
 /// that entity after the parent scene has been applied.
+///
+/// `if` / `else if` / `else` entries are conditional child items. They must be
+/// standalone items, separated from sibling items with `--`. Each branch is a
+/// single scene item and is mounted or unmounted reactively. The condition
+/// accepts `bool`, `SignalHandle<bool>`, or a closure taking `&EffectContext`.
 #[proc_macro]
 pub fn view(input: TokenStream) -> TokenStream {
     match expand_view(input.into()) {
@@ -32,7 +37,7 @@ pub fn view(input: TokenStream) -> TokenStream {
 fn expand_view(input: TokenStream2) -> syn::Result<TokenStream2> {
     let block = syn::parse2::<Block>(quote!({ #input }))?;
     let mut statements = block.stmts;
-    let (mut scene_macro, scene_attrs) = match statements.pop() {
+    let (scene_macro, scene_attrs) = match statements.pop() {
         Some(Stmt::Expr(Expr::Macro(expression_macro), None)) => {
             (expression_macro.mac, expression_macro.attrs)
         }
@@ -71,8 +76,50 @@ fn expand_view(input: TokenStream2) -> syn::Result<TokenStream2> {
     };
 
     let runtime = runtime_path();
+    let output = expand_recipe(
+        &runtime,
+        scene_macro,
+        scene_attrs,
+        is_scene_list,
+        statements,
+        &[],
+    )?;
+
+    let constructor = if is_scene_list {
+        quote! { #runtime::ViewDef::new_scene_list }
+    } else {
+        quote! { #runtime::ViewDef::new }
+    };
+    let body = output.body;
+
+    Ok(quote! {
+        #constructor(move || {
+            #body
+        })
+    })
+}
+
+fn expand_recipe(
+    runtime: &TokenStream2,
+    mut scene_macro: syn::Macro,
+    scene_attrs: Vec<Attribute>,
+    is_scene_list: bool,
+    mut statements: Vec<Stmt>,
+    outer_handles: &[Ident],
+) -> syn::Result<RecipeOutput> {
+    let raw_scene_tokens = scene_macro.tokens.clone();
+    let mut extraction = Extraction::default();
+    let tokens = if is_scene_list {
+        extract_scene_list(runtime, scene_macro.tokens.clone(), true, &mut extraction)?
+    } else {
+        extract_scene(runtime, scene_macro.tokens.clone(), &mut extraction)?
+    };
+
+    let mut outer_token_names = Vec::new();
+    collect_ident_matches(&raw_scene_tokens, outer_handles, &mut outer_token_names);
+
     let mut node_names = Vec::new();
-    collect_bsn_names(scene_macro.tokens.clone(), &mut node_names)?;
+    collect_bsn_names(tokens.clone(), &mut node_names)?;
     let node_bindings = node_names
         .iter()
         .enumerate()
@@ -93,17 +140,191 @@ fn expand_view(input: TokenStream2) -> syn::Result<TokenStream2> {
         }
     }
 
+    let mut captures = Vec::new();
+    for name in outer_token_names {
+        if !contains_ident(&local_names, &name) {
+            add_capture(&mut captures, name);
+        }
+    }
+
+    let mut capture_locals = local_names.clone();
+    for spec in &extraction.conditionals {
+        add_ident_unique(&mut capture_locals, spec.marker.clone());
+    }
+    let mut component_captures = Vec::new();
+    collect_scene_captures(&tokens, &capture_locals, &mut component_captures);
+    for capture in &component_captures {
+        add_capture(&mut captures, capture.clone());
+    }
+    let mut component_capture_bindings = TokenStream2::new();
+    for capture in &component_captures {
+        component_capture_bindings.extend(quote! {
+            #[allow(unused_variables)]
+            let #capture = #capture.clone();
+        });
+    }
+
+    let mut conditional_code = TokenStream2::new();
+    for (spec_index, spec) in extraction.conditionals.iter().enumerate() {
+        let mut branch_declarations = TokenStream2::new();
+        let mut branch_idents = Vec::with_capacity(spec.arms.len());
+        let mut branch_outer_handles = handles_in_scope.clone();
+        for handle in outer_handles {
+            add_ident_unique(&mut branch_outer_handles, handle.clone());
+        }
+
+        for (arm_index, arm) in spec.arms.iter().enumerate() {
+            let branch_ident = Ident::new(
+                &format!("__leimi_branch_{spec_index}_{arm_index}"),
+                Span::call_site(),
+            );
+            let branch_macro = branch_macro(runtime, arm.body.clone())?;
+            let branch_output = expand_recipe(
+                runtime,
+                branch_macro,
+                Vec::new(),
+                false,
+                Vec::new(),
+                &branch_outer_handles,
+            )?;
+            for capture in &branch_output.captures {
+                if !contains_ident(&local_names, capture) {
+                    add_capture(&mut captures, capture.clone());
+                }
+            }
+            let capture_bindings = branch_output.captures.iter().map(|capture| {
+                quote! {
+                    let #capture = #capture.clone();
+                }
+            });
+            let branch_body = branch_output.body;
+            branch_declarations.extend(quote! {
+                let #branch_ident = {
+                    #(#capture_bindings)*
+                    #runtime::ViewDef::new(move || {
+                        #branch_body
+                    })
+                };
+            });
+            branch_idents.push(branch_ident);
+        }
+
+        let mut condition_locals = TokenStream2::new();
+        let mut condition_arms = Vec::new();
+        for (arm_index, arm) in spec.arms.iter().enumerate() {
+            let Some(condition_expr) = &arm.condition else {
+                continue;
+            };
+            let condition_ident = Ident::new(
+                &format!("__leimi_condition_{spec_index}_{arm_index}"),
+                Span::call_site(),
+            );
+            let outer_captures = collect_value_outer_captures(condition_expr, &local_names);
+            for capture in &outer_captures {
+                add_capture(&mut captures, capture.clone());
+            }
+
+            let (clone_names, constructor) = if let Expr::Path(path) = condition_expr
+                && let Some(ident) = simple_ident_path(path)
+            {
+                let is_local = contains_ident(&local_names, ident);
+                let is_handle = contains_ident(&handles_in_scope, ident);
+                let should_clone = is_handle
+                    || (!is_local && !is_uppercase_ident(ident) && !is_reserved_ident(ident));
+                let expression = if should_clone {
+                    quote! { (#condition_expr).clone() }
+                } else {
+                    quote! { #condition_expr }
+                };
+                (
+                    Vec::new(),
+                    quote! { #runtime::IntoCondition::into_condition(#expression) },
+                )
+            } else {
+                let mut clone_names = Vec::new();
+                for capture in &outer_captures {
+                    add_ident_unique(&mut clone_names, capture.clone());
+                }
+                let mut used_paths = Vec::new();
+                collect_path_idents(condition_expr, &mut used_paths);
+                for used in used_paths {
+                    if let Some(declared) = handles_in_scope.iter().find(|name| *name == &used) {
+                        add_ident_unique(&mut clone_names, declared.clone());
+                    }
+                }
+                let constructor = match condition_expr {
+                    Expr::Closure(closure) => {
+                        let mut closure = closure.clone();
+                        if closure.capture.is_none() {
+                            closure.capture = Some(Default::default());
+                        }
+                        quote! { #runtime::Condition::new(#closure) }
+                    }
+                    _ => quote! { #runtime::IntoCondition::into_condition(#condition_expr) },
+                };
+                (clone_names, constructor)
+            };
+
+            let clone_bindings = clone_names.iter().map(|name| {
+                quote! {
+                    let #name = #name.clone();
+                }
+            });
+            condition_locals.extend(quote! {
+                let #condition_ident = {
+                    #(#clone_bindings)*
+                    #constructor
+                };
+            });
+            condition_arms.push((arm_index, condition_ident));
+        }
+
+        let fallback = spec
+            .arms
+            .last()
+            .filter(|arm| arm.condition.is_none())
+            .map(|_| spec.arms.len() - 1)
+            .unwrap_or(spec.arms.len());
+        let mut condition_expression = quote! { #fallback };
+        for (arm_index, condition_ident) in condition_arms.into_iter().rev() {
+            condition_expression = quote! {
+                if #condition_ident.evaluate(&ctx) {
+                    #arm_index
+                } else {
+                    #condition_expression
+                }
+            };
+        }
+        let condition_handle = Ident::new(
+            &format!("__leimi_condition_handle_{spec_index}"),
+            Span::call_site(),
+        );
+        let marker = &spec.marker;
+        conditional_code.extend(quote! {
+            #condition_locals
+            let #condition_handle = #runtime::memo(move |ctx| {
+                #condition_expression
+            });
+            #branch_declarations
+            let #marker = #runtime::conditional(
+                #condition_handle,
+                vec![#(#branch_idents),*],
+            );
+        });
+    }
+
     let mut child_statements = TokenStream2::new();
     let mut child_count = 0usize;
-    scene_macro.tokens = rewrite_bsn_tokens(
-        scene_macro.tokens.clone(),
-        &runtime,
-        &node_bindings,
-        &handles_in_scope,
-        &local_names,
-        &mut child_statements,
-        &mut child_count,
-    )?;
+    let mut rewrite = RewriteContext {
+        runtime,
+        node_bindings: &node_bindings,
+        handles_in_scope: &handles_in_scope,
+        local_names: &local_names,
+        child_statements: &mut child_statements,
+        child_count: &mut child_count,
+        captures: &mut captures,
+    };
+    scene_macro.tokens = rewrite_bsn_tokens(tokens, &mut rewrite)?;
     let final_expression = Expr::Macro(syn::ExprMacro {
         attrs: scene_attrs,
         mac: scene_macro,
@@ -117,20 +338,29 @@ fn expand_view(input: TokenStream2) -> syn::Result<TokenStream2> {
             let #hidden = #name.clone();
         });
     }
-    let constructor = if is_scene_list {
-        quote! { #runtime::ViewDef::new_scene_list }
-    } else {
-        quote! { #runtime::ViewDef::new }
+
+    let body = quote! {
+        #handle_declarations
+        #component_capture_bindings
+        #(#statements)*
+        #conditional_code
+        #child_statements
+        #final_expression
     };
 
-    Ok(quote! {
-        #constructor(move || {
-            #handle_declarations
-            #(#statements)*
-            #child_statements
-            #final_expression
-        })
-    })
+    Ok(RecipeOutput { body, captures })
+}
+
+struct RecipeOutput {
+    body: TokenStream2,
+    captures: Vec<Ident>,
+}
+
+fn branch_macro(runtime: &TokenStream2, tokens: TokenStream2) -> syn::Result<syn::Macro> {
+    let expression: syn::ExprMacro = syn::parse2(quote! { #runtime::__leimi_bsn! {} })?;
+    let mut macro_item = expression.mac;
+    macro_item.tokens = tokens;
+    Ok(macro_item)
 }
 
 fn rewrite_dsl_statement(
@@ -163,7 +393,7 @@ fn rewrite_dsl_statement(
                 let Expr::Call(call) = &mut *init.expr else {
                     return Ok(());
                 };
-                wrap_first_closure(&mut call.args, handles_in_scope, local_names)?;
+                let _ = wrap_first_closure(&mut call.args, handles_in_scope, local_names)?;
             }
             if let Some(name) = local_name {
                 remove_handle(handles_in_scope, &name);
@@ -180,7 +410,7 @@ fn rewrite_dsl_statement(
             let Expr::Call(call) = expression else {
                 return Ok(());
             };
-            wrap_first_closure(&mut call.args, handles_in_scope, local_names)?;
+            let _ = wrap_first_closure(&mut call.args, handles_in_scope, local_names)?;
         }
         _ => {}
     }
@@ -204,13 +434,13 @@ fn wrap_first_closure(
     args: &mut Punctuated<Expr, Token![,]>,
     handles_in_scope: &[Ident],
     local_names: &[Ident],
-) -> syn::Result<()> {
+) -> syn::Result<Vec<Ident>> {
     let Some(first) = args.first_mut() else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     let outer_captures = collect_outer_captures(first, local_names);
     let Expr::Closure(closure) = first else {
-        return Ok(());
+        return Ok(outer_captures);
     };
     let mut closure = closure.clone();
     if closure.capture.is_none() {
@@ -229,7 +459,7 @@ fn wrap_first_closure(
         }
     });
     *first = syn::parse2(quote! { { #(#binds)* #(#outer_binds)* #closure } })?;
-    Ok(())
+    Ok(outer_captures)
 }
 
 fn collect_pat_bindings(pat: &Pat, names: &mut Vec<Ident>) {
@@ -345,6 +575,166 @@ fn dsl_call_method(expression: &Expr) -> Option<Ident> {
     .then(|| segment.ident.clone())
 }
 
+fn collect_scene_captures(tokens: &TokenStream2, local_names: &[Ident], captures: &mut Vec<Ident>) {
+    for token in tokens.clone().into_iter() {
+        let TokenTree::Group(group) = token else {
+            continue;
+        };
+        match group.delimiter() {
+            Delimiter::Bracket => {
+                collect_scene_captures(&group.stream(), local_names, captures);
+            }
+            Delimiter::Parenthesis | Delimiter::Brace => {
+                collect_group_captures(&group, local_names, captures);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_group_captures(group: &Group, local_names: &[Ident], captures: &mut Vec<Ident>) {
+    let sanitized = sanitize_expression_tokens(group.stream());
+    match group.delimiter() {
+        Delimiter::Parenthesis => {
+            if let Ok(expr) = syn::parse2::<Expr>(quote! { (#sanitized) }) {
+                for capture in collect_value_outer_captures(&expr, local_names) {
+                    add_capture(captures, capture);
+                }
+                return;
+            }
+        }
+        Delimiter::Brace => {
+            let mut parsed = false;
+            if let Ok(expr) = syn::parse2::<Expr>(quote! { __LeimiCaptures { #sanitized } }) {
+                for capture in collect_value_outer_captures(&expr, local_names) {
+                    add_capture(captures, capture);
+                }
+                parsed = true;
+            }
+            if let Ok(expr) = syn::parse2::<Expr>(quote! { { #sanitized } }) {
+                for capture in collect_value_outer_captures(&expr, local_names) {
+                    add_capture(captures, capture);
+                }
+                parsed = true;
+            }
+            if parsed {
+                return;
+            }
+        }
+        _ => return,
+    }
+
+    for token in group.stream().into_iter() {
+        if let TokenTree::Group(inner) = token
+            && matches!(inner.delimiter(), Delimiter::Parenthesis | Delimiter::Brace)
+        {
+            collect_group_captures(&inner, local_names, captures);
+        }
+    }
+}
+
+fn sanitize_expression_tokens(tokens: TokenStream2) -> TokenStream2 {
+    let mut output = TokenStream2::new();
+    let mut iterator = tokens.into_iter().peekable();
+    while let Some(token) = iterator.next() {
+        if let TokenTree::Punct(punct) = &token
+            && punct.as_char() == '#'
+            && matches!(iterator.peek(), Some(TokenTree::Ident(_)))
+        {
+            continue;
+        }
+        match token {
+            TokenTree::Group(group) => {
+                let inner = sanitize_expression_tokens(group.stream());
+                let mut new_group = Group::new(group.delimiter(), inner);
+                new_group.set_span(group.span());
+                output.extend(std::iter::once(TokenTree::Group(new_group)));
+            }
+            other => output.extend(std::iter::once(other)),
+        }
+    }
+    output
+}
+
+fn collect_value_outer_captures(expr: &Expr, local_names: &[Ident]) -> Vec<Ident> {
+    struct BoundIdents {
+        names: Vec<Ident>,
+    }
+
+    impl<'ast> Visit<'ast> for BoundIdents {
+        fn visit_pat_ident(&mut self, node: &'ast syn::PatIdent) {
+            if !self.names.iter().any(|name| name == &node.ident) {
+                self.names.push(node.ident.clone());
+            }
+            visit::visit_pat_ident(self, node);
+        }
+    }
+
+    let mut bound = BoundIdents {
+        names: local_names.to_vec(),
+    };
+    bound.visit_expr(expr);
+    collect_value_captures_with_bound(expr, &bound.names)
+}
+
+fn collect_value_captures_with_bound(expr: &Expr, bound: &[Ident]) -> Vec<Ident> {
+    struct Captures<'a> {
+        bound: &'a [Ident],
+        captures: Vec<Ident>,
+    }
+
+    impl<'ast> Visit<'ast> for Captures<'_> {
+        fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
+            if let Some(ident) = simple_ident_path(node)
+                && !self.bound.iter().any(|name| name == ident)
+                && !self.captures.iter().any(|name| name == ident)
+                && !is_reserved_ident(ident)
+                && !is_uppercase_ident(ident)
+            {
+                self.captures.push(ident.clone());
+            }
+            visit::visit_expr_path(self, node);
+        }
+
+        fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+            // A simple path used as a callee is normally a function item, not
+            // an outer value that should be cloned into the recipe.
+            if !matches!(
+                node.func.as_ref(),
+                Expr::Path(path) if simple_ident_path(path).is_some()
+            ) {
+                self.visit_expr(&node.func);
+            }
+            for argument in &node.args {
+                self.visit_expr(argument);
+            }
+        }
+
+        fn visit_expr_macro(&mut self, node: &'ast syn::ExprMacro) {
+            let tokens = sanitize_expression_tokens(node.mac.tokens.clone());
+            let parsed = match node.mac.delimiter {
+                syn::MacroDelimiter::Paren(_) => syn::parse2::<Expr>(quote! { (#tokens) }),
+                syn::MacroDelimiter::Bracket(_) => syn::parse2::<Expr>(quote! { [#tokens] }),
+                syn::MacroDelimiter::Brace(_) => syn::parse2::<Expr>(quote! { { #tokens } }),
+            };
+            if let Ok(expr) = parsed {
+                for capture in collect_value_captures_with_bound(&expr, self.bound) {
+                    if !self.captures.iter().any(|name| name == &capture) {
+                        self.captures.push(capture);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut captures = Captures {
+        bound,
+        captures: Vec::new(),
+    };
+    captures.visit_expr(expr);
+    captures.captures
+}
+
 fn collect_bsn_names(tokens: TokenStream2, node_names: &mut Vec<Ident>) -> syn::Result<()> {
     let mut tokens = tokens.into_iter().peekable();
     while let Some(token) = tokens.next() {
@@ -374,15 +764,24 @@ fn collect_bsn_names(tokens: TokenStream2, node_names: &mut Vec<Ident>) -> syn::
     Ok(())
 }
 
+struct RewriteContext<'a> {
+    runtime: &'a TokenStream2,
+    node_bindings: &'a [(Ident, Ident)],
+    handles_in_scope: &'a [Ident],
+    local_names: &'a [Ident],
+    child_statements: &'a mut TokenStream2,
+    child_count: &'a mut usize,
+    captures: &'a mut Vec<Ident>,
+}
+
 fn rewrite_bsn_tokens(
     tokens: TokenStream2,
-    runtime: &TokenStream2,
-    node_bindings: &[(Ident, Ident)],
-    handles_in_scope: &[Ident],
-    local_names: &[Ident],
-    child_statements: &mut TokenStream2,
-    child_count: &mut usize,
+    context: &mut RewriteContext<'_>,
 ) -> syn::Result<TokenStream2> {
+    let runtime = context.runtime;
+    let node_bindings = context.node_bindings;
+    let handles_in_scope = context.handles_in_scope;
+    let local_names = context.local_names;
     let mut output = TokenStream2::new();
     let mut tokens = tokens.into_iter().peekable();
     let mut angle_depth = 0usize;
@@ -400,6 +799,9 @@ fn rewrite_bsn_tokens(
                     let (path, mut args) = parse_child_call(&mut tokens, punct.span())?;
                     clone_handle_arguments(&mut args, handles_in_scope)?;
                     let outer_captures = collect_outer_captures_from_args(&args, local_names);
+                    for capture in &outer_captures {
+                        add_capture(context.captures, capture.clone());
+                    }
                     let child_call = if outer_captures.is_empty() {
                         quote! { #path(#args) }
                     } else {
@@ -411,11 +813,11 @@ fn rewrite_bsn_tokens(
                         quote! {{ #(#bindings)* #path(#args) }}
                     };
                     let child_ident = Ident::new(
-                        &format!("__leimi_child_{}", *child_count),
+                        &format!("__leimi_child_{}", *context.child_count),
                         Span::call_site(),
                     );
-                    *child_count += 1;
-                    child_statements.extend(quote! {
+                    *context.child_count += 1;
+                    context.child_statements.extend(quote! {
                         let #child_ident = #runtime::subview(#child_call);
                     });
                     output.extend(quote_spanned! { punct.span() =>
@@ -456,29 +858,30 @@ fn rewrite_bsn_tokens(
                     unreachable!();
                 };
                 let parser = Punctuated::<Expr, Token![,]>::parse_terminated;
-                if let Ok(mut args) = parser.parse2(group.stream())
+                let parsed: syn::Result<Punctuated<Expr, Token![,]>> =
+                    parser.parse2(group.stream());
+                let mut replacement = None;
+                if let Ok(mut args) = parsed
                     && matches!(args.first(), Some(Expr::Closure(_)))
-                    && wrap_first_closure(&mut args, handles_in_scope, local_names).is_ok()
+                    && let Ok(closure_captures) =
+                        wrap_first_closure(&mut args, handles_in_scope, local_names)
                 {
-                    output.extend(quote! { #ident });
+                    for capture in closure_captures {
+                        add_capture(context.captures, capture);
+                    }
                     let mut new_group = Group::new(Delimiter::Parenthesis, quote! { #args });
                     new_group.set_span(group.span());
+                    replacement = Some(new_group);
+                }
+                output.extend(quote! { #ident });
+                if let Some(new_group) = replacement {
                     output.extend(std::iter::once(TokenTree::Group(new_group)));
                 } else {
-                    output.extend(quote! { #ident });
                     output.extend(std::iter::once(TokenTree::Group(group)));
                 }
             }
             TokenTree::Group(group) if group.delimiter() == Delimiter::Bracket => {
-                let tokens = rewrite_bsn_tokens(
-                    group.stream(),
-                    runtime,
-                    node_bindings,
-                    handles_in_scope,
-                    local_names,
-                    child_statements,
-                    child_count,
-                )?;
+                let tokens = rewrite_bsn_tokens(group.stream(), context)?;
                 let mut new_group = Group::new(Delimiter::Bracket, tokens);
                 new_group.set_span(group.span());
                 output.extend(std::iter::once(TokenTree::Group(new_group)));
@@ -487,6 +890,289 @@ fn rewrite_bsn_tokens(
         }
     }
     Ok(output)
+}
+
+#[derive(Default)]
+struct Extraction {
+    conditionals: Vec<ConditionalSpec>,
+    next_marker: usize,
+}
+
+struct ConditionalSpec {
+    marker: Ident,
+    arms: Vec<ConditionalArm>,
+}
+
+struct ConditionalArm {
+    condition: Option<Expr>,
+    body: TokenStream2,
+}
+
+fn extract_scene_list(
+    runtime: &TokenStream2,
+    tokens: TokenStream2,
+    allow_conditionals: bool,
+    extraction: &mut Extraction,
+) -> syn::Result<TokenStream2> {
+    let mut output = TokenStream2::new();
+    let mut item = TokenStream2::new();
+    let mut iterator = tokens.into_iter().peekable();
+
+    while let Some(token) = iterator.next() {
+        let mut separator = None;
+        if let TokenTree::Punct(punct) = &token {
+            if punct.as_char() == ',' {
+                separator = Some(TokenStream2::from(TokenTree::Punct(punct.clone())));
+            } else if punct.as_char() == '-'
+                && let Some(TokenTree::Punct(next)) = iterator.peek()
+                && next.as_char() == '-'
+            {
+                let next = iterator.next().expect("peeked token disappeared");
+                let mut tokens = TokenStream2::new();
+                tokens.extend([token.clone(), next]);
+                separator = Some(tokens);
+            }
+        }
+
+        if let Some(separator) = separator {
+            let processed = process_scene_list_item(item, runtime, allow_conditionals, extraction)?;
+            output.extend(processed);
+            output.extend(separator);
+            item = TokenStream2::new();
+        } else {
+            item.extend(std::iter::once(token));
+        }
+    }
+
+    let processed = process_scene_list_item(item, runtime, allow_conditionals, extraction)?;
+    output.extend(processed);
+    Ok(output)
+}
+
+fn process_scene_list_item(
+    item: TokenStream2,
+    runtime: &TokenStream2,
+    allow_conditionals: bool,
+    extraction: &mut Extraction,
+) -> syn::Result<TokenStream2> {
+    if item.is_empty() {
+        return Ok(item);
+    }
+
+    let first = item.clone().into_iter().next();
+    if let Some(TokenTree::Ident(ident)) = first
+        && ident == "if"
+    {
+        if !allow_conditionals {
+            return Err(syn::Error::new(
+                ident.span(),
+                "conditional items are only supported inside `Children` lists or `bsn_list!`",
+            ));
+        }
+        let arms = parse_conditional(item)?;
+        let marker = Ident::new(
+            &format!("__leimi_condition_marker_{}", extraction.next_marker),
+            Span::call_site(),
+        );
+        extraction.next_marker += 1;
+        extraction.conditionals.push(ConditionalSpec {
+            marker: marker.clone(),
+            arms,
+        });
+        return Ok(quote! { #runtime::SubViewCondition(#marker) });
+    }
+
+    extract_scene(runtime, item, extraction)
+}
+
+fn extract_scene(
+    runtime: &TokenStream2,
+    tokens: TokenStream2,
+    extraction: &mut Extraction,
+) -> syn::Result<TokenStream2> {
+    let mut output = TokenStream2::new();
+    let mut last_ident: Option<String> = None;
+
+    for token in tokens {
+        match token {
+            TokenTree::Ident(ident) => {
+                if ident == "if" {
+                    return Err(syn::Error::new(
+                        ident.span(),
+                        "`if` must be its own view item; separate sibling items with `--`",
+                    ));
+                }
+                last_ident = Some(ident.to_string());
+                output.extend(std::iter::once(TokenTree::Ident(ident)));
+            }
+            TokenTree::Group(group) if group.delimiter() == Delimiter::Bracket => {
+                let allow_conditionals = last_ident.as_deref() == Some("Children");
+                let inner =
+                    extract_scene_list(runtime, group.stream(), allow_conditionals, extraction)?;
+                let mut new_group = Group::new(Delimiter::Bracket, inner);
+                new_group.set_span(group.span());
+                output.extend(std::iter::once(TokenTree::Group(new_group)));
+            }
+            other => output.extend(std::iter::once(other)),
+        }
+    }
+
+    Ok(output)
+}
+
+fn parse_conditional(item: TokenStream2) -> syn::Result<Vec<ConditionalArm>> {
+    let mut tokens = item.into_iter().peekable();
+    let Some(TokenTree::Ident(if_ident)) = tokens.next() else {
+        return Err(syn::Error::new(
+            Span::call_site(),
+            "expected a conditional item",
+        ));
+    };
+    debug_assert_eq!(if_ident, "if");
+
+    let mut arms = Vec::new();
+    loop {
+        let mut condition_tokens = TokenStream2::new();
+        let mut body = None;
+        for token in tokens.by_ref() {
+            match token {
+                TokenTree::Group(group) if group.delimiter() == Delimiter::Brace => {
+                    body = Some(group.stream());
+                    break;
+                }
+                other => condition_tokens.extend(std::iter::once(other)),
+            }
+        }
+        let Some(body) = body else {
+            return Err(syn::Error::new(
+                if_ident.span(),
+                "expected a `{ ... }` body after the conditional expression",
+            ));
+        };
+        let condition: Expr = syn::parse2(condition_tokens)?;
+        arms.push(ConditionalArm {
+            condition: Some(condition),
+            body,
+        });
+
+        let is_else = matches!(
+            tokens.peek(),
+            Some(TokenTree::Ident(ident)) if ident == "else"
+        );
+        if !is_else {
+            break;
+        }
+        tokens.next();
+
+        let is_else_if = matches!(
+            tokens.peek(),
+            Some(TokenTree::Ident(ident)) if ident == "if"
+        );
+        if is_else_if {
+            tokens.next();
+            continue;
+        }
+
+        let Some(TokenTree::Group(group)) = tokens.next() else {
+            return Err(syn::Error::new(
+                if_ident.span(),
+                "expected `if` or `{ ... }` after `else`",
+            ));
+        };
+        if group.delimiter() != Delimiter::Brace {
+            return Err(syn::Error::new(
+                group.span(),
+                "expected `if` or `{ ... }` after `else`",
+            ));
+        }
+        arms.push(ConditionalArm {
+            condition: None,
+            body: group.stream(),
+        });
+        break;
+    }
+
+    if let Some(token) = tokens.next() {
+        return Err(syn::Error::new(
+            token.span(),
+            "unexpected tokens after the conditional item",
+        ));
+    }
+
+    for arm in &arms {
+        if has_top_level_list_separator(&arm.body) {
+            return Err(syn::Error::new(
+                Span::call_site(),
+                "each conditional branch must contain exactly one scene item",
+            ));
+        }
+    }
+
+    Ok(arms)
+}
+
+fn has_top_level_list_separator(tokens: &TokenStream2) -> bool {
+    let mut iterator = tokens.clone().into_iter().peekable();
+    while let Some(token) = iterator.next() {
+        if let TokenTree::Punct(punct) = token {
+            if punct.as_char() == ',' {
+                return true;
+            }
+            if punct.as_char() == '-'
+                && let Some(TokenTree::Punct(next)) = iterator.peek()
+                && next.as_char() == '-'
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn add_ident_unique(names: &mut Vec<Ident>, name: Ident) {
+    if !contains_ident(names, &name) {
+        names.push(name);
+    }
+}
+
+fn add_capture(captures: &mut Vec<Ident>, name: Ident) {
+    add_ident_unique(captures, name);
+}
+
+fn contains_ident(names: &[Ident], name: &Ident) -> bool {
+    names.iter().any(|existing| existing == name)
+}
+
+fn collect_path_idents(expr: &Expr, names: &mut Vec<Ident>) {
+    struct Collector<'a>(&'a mut Vec<Ident>);
+
+    impl<'ast> Visit<'ast> for Collector<'_> {
+        fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
+            if let Some(ident) = simple_ident_path(node) {
+                add_ident_unique(self.0, ident.clone());
+            }
+            visit::visit_expr_path(self, node);
+        }
+    }
+
+    let mut collector = Collector(names);
+    collector.visit_expr(expr);
+}
+
+fn collect_ident_matches(tokens: &TokenStream2, candidates: &[Ident], output: &mut Vec<Ident>) {
+    for token in tokens.clone().into_iter() {
+        match token {
+            TokenTree::Ident(ident) => {
+                if contains_ident(candidates, &ident) {
+                    add_ident_unique(output, ident);
+                }
+            }
+            TokenTree::Group(group) => {
+                collect_ident_matches(&group.stream(), candidates, output);
+            }
+            _ => {}
+        }
+    }
 }
 
 fn parse_child_call(
