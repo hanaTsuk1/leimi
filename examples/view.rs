@@ -4,7 +4,7 @@ use bevy::{
     camera::Camera2d,
     ecs::{hierarchy::Children, observer::On, system::Query},
     picking::events::PointerClick,
-    scene::{bsn_list, on},
+    scene::{bsn, bsn_list, on},
     ui::{FlexDirection, Node, UiRect, px, widget::Text},
     ui_widgets::Button,
 };
@@ -13,11 +13,21 @@ use leimi::{LeimiPlugin, Signal, SpawnViewSystem, View, effect, signal, view};
 fn main() {
     App::new()
         .add_plugins((DefaultPlugins, LeimiPlugin))
-        .add_systems(Startup, view.spawn())
+        .add_systems(Startup, app.spawn())
         .run();
 }
 
-fn view() -> impl View {
+fn app() -> impl View {
+    view! {
+        bsn_list! {
+            Camera2d
+            --
+            >counter()
+        }
+    }
+}
+
+fn counter() -> impl View {
     view! {
         let count = signal(0u32);
 
@@ -28,9 +38,7 @@ fn view() -> impl View {
             });
         });
 
-        bsn_list! {
-            Camera2d
-            --
+        bsn! {
             #container
             Node {
                 flex_direction: FlexDirection::Column,

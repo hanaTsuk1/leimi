@@ -1,10 +1,18 @@
 use std::{cell::RefCell, sync::Arc};
 
-use bevy_ecs::{component::Component, entity::Entity, error::BevyError, world::World};
-use bevy_scene::{EntityWorldMutSceneExt, Scene, SceneList, SpawnSceneError, WorldSceneExt};
+use bevy_ecs::{
+    component::Component,
+    entity::Entity,
+    error::BevyError,
+    hierarchy::{ChildOf, Children},
+    world::World,
+};
+use bevy_scene::{EntityWorldMutSceneExt, Scene, SceneList, WorldSceneExt};
 use leimi_reactivity::{EffectContext, IntoSignal, SignalHandle, SignalValue, WorldReactivityExt};
 
 type ReactiveSpawn = Box<dyn FnOnce(&mut World, Entity) + Send + 'static>;
+type ChildSpawn =
+    Box<dyn FnOnce(&mut World, Entity) -> Result<ViewInstance, BevyError> + Send + 'static>;
 type ViewRecipe = dyn Fn() -> ViewTarget + Send + Sync;
 
 enum ViewTarget {
@@ -20,6 +28,10 @@ struct ViewRootOf(Entity);
 #[relationship_target(relationship = ViewRootOf, linked_spawn)]
 struct ViewRoots(Vec<Entity>);
 
+/// Marks an entity that mounts a child view collected by `view!`.
+#[derive(Component, Default, Clone)]
+pub struct SubViewIndex(pub usize);
+
 /// Collects reactive declarations while a [`ViewDef`] recipe runs.
 ///
 /// Signals and memos are materialized before the scene is applied, while
@@ -29,6 +41,7 @@ struct ViewRoots(Vec<Entity>);
 pub struct ViewBuilder {
     state: Vec<ReactiveSpawn>,
     effects: Vec<ReactiveSpawn>,
+    children: Vec<Option<ChildSpawn>>,
 }
 
 impl ViewBuilder {
@@ -64,6 +77,14 @@ impl ViewBuilder {
         self.effects.push(Box::new(move |world, owner| {
             world.spawn_effect(function, owner);
         }));
+    }
+
+    fn add_child<V: View>(&mut self, view: V) -> usize {
+        let index = self.children.len();
+        self.children.push(Some(Box::new(move |world, entity| {
+            view.spawn_into(world, entity)
+        })));
+        index
     }
 
     fn materialize_state(&mut self, world: &mut World, owner: Entity) {
@@ -143,6 +164,12 @@ where
     with_current_builder(|builder| builder.effect(function));
 }
 
+/// Collects a child view for the currently running parent recipe and returns
+/// the index stored in [`SubViewIndex`].
+pub fn subview<V: View>(view: V) -> usize {
+    with_current_builder(|builder| builder.add_child(view))
+}
+
 /// A view that can be spawned into a [`World`].
 ///
 /// Implement this trait when you want a function signature such as
@@ -161,6 +188,12 @@ pub trait View: Send + Sync + 'static {
     fn spawn(
         &self,
     ) -> impl FnMut(&mut World) -> Result<ViewInstance, BevyError> + Send + Sync + 'static;
+
+    /// Spawns this view into an existing entity.
+    ///
+    /// For a single-scene view, that entity becomes the root. For a scene
+    /// list, it becomes the owner and the display roots are placed beside it.
+    fn spawn_into(&self, world: &mut World, entity: Entity) -> Result<ViewInstance, BevyError>;
 }
 
 /// A recipe that produces a BSN scene and its reactive state.
@@ -193,15 +226,17 @@ impl ViewDef {
         }
     }
 
-    fn spawn(&self, world: &mut World) -> Result<ViewInstance, SpawnSceneError> {
-        let (target, mut builder) = {
-            let _guard = enter_view_builder(ViewBuilder::default());
-            let target = (self.build)();
-            let builder = CURRENT_VIEW_BUILDER
-                .with(|slot| slot.borrow_mut().take())
-                .expect("view builder disappeared during recipe");
-            (target, builder)
-        };
+    fn build_recipe(&self) -> (ViewTarget, ViewBuilder) {
+        let _guard = enter_view_builder(ViewBuilder::default());
+        let target = (self.build)();
+        let builder = CURRENT_VIEW_BUILDER
+            .with(|slot| slot.borrow_mut().take())
+            .expect("view builder disappeared during recipe");
+        (target, builder)
+    }
+
+    fn spawn_root(&self, world: &mut World) -> Result<ViewInstance, BevyError> {
+        let (target, mut builder) = self.build_recipe();
 
         match target {
             ViewTarget::Scene(scene) => {
@@ -212,10 +247,14 @@ impl ViewDef {
 
                 if let Err(error) = world.entity_mut(root).apply_scene(scene) {
                     world.entity_mut(root).despawn();
-                    return Err(error);
+                    return Err(error.into());
                 }
 
                 builder.materialize_effects(world, root);
+                if let Err(error) = spawn_subviews(world, &[root], &mut builder.children) {
+                    world.entity_mut(root).despawn();
+                    return Err(error);
+                }
                 Ok(ViewInstance {
                     owner: root,
                     roots: vec![root],
@@ -230,18 +269,103 @@ impl ViewDef {
                     Ok(roots) => roots,
                     Err(error) => {
                         world.entity_mut(owner).despawn();
-                        return Err(error);
+                        return Err(error.into());
                     }
                 };
 
-                for &root in &roots {
-                    world.entity_mut(root).insert(ViewRootOf(owner));
-                }
-
+                link_roots_to_owner(world, owner, &roots);
                 builder.materialize_effects(world, owner);
+                if let Err(error) = spawn_subviews(world, &roots, &mut builder.children) {
+                    world.entity_mut(owner).despawn();
+                    return Err(error);
+                }
                 Ok(ViewInstance { owner, roots })
             }
         }
+    }
+
+    fn spawn_into(&self, world: &mut World, owner: Entity) -> Result<ViewInstance, BevyError> {
+        let (target, mut builder) = self.build_recipe();
+
+        match target {
+            ViewTarget::Scene(scene) => {
+                builder.materialize_state(world, owner);
+                world.entity_mut(owner).apply_scene(scene)?;
+                builder.materialize_effects(world, owner);
+                spawn_subviews(world, &[owner], &mut builder.children)?;
+                Ok(ViewInstance {
+                    owner,
+                    roots: vec![owner],
+                })
+            }
+            ViewTarget::SceneList(scene_list) => {
+                builder.materialize_state(world, owner);
+                let roots = world.spawn_scene_list(scene_list)?;
+                link_roots_to_owner(world, owner, &roots);
+
+                // A scene list has no single root. Keep `owner` as the
+                // lifecycle entity and place the display roots next to it
+                // in its parent's UI hierarchy.
+                let parent = world.get::<ChildOf>(owner).map(ChildOf::parent);
+                if let Some(parent) = parent {
+                    let insert_index = world
+                        .get::<Children>(parent)
+                        .map(|children| {
+                            children
+                                .iter()
+                                .position(|&child| child == owner)
+                                .map_or(children.len(), |index| index + 1)
+                        })
+                        .unwrap_or(0);
+                    world
+                        .entity_mut(parent)
+                        .insert_children(insert_index, &roots);
+                }
+
+                builder.materialize_effects(world, owner);
+                spawn_subviews(world, &roots, &mut builder.children)?;
+                Ok(ViewInstance { owner, roots })
+            }
+        }
+    }
+}
+
+fn link_roots_to_owner(world: &mut World, owner: Entity, roots: &[Entity]) {
+    for &root in roots {
+        world.entity_mut(root).insert(ViewRootOf(owner));
+    }
+}
+
+fn spawn_subviews(
+    world: &mut World,
+    roots: &[Entity],
+    children: &mut [Option<ChildSpawn>],
+) -> Result<(), BevyError> {
+    let mut markers = Vec::new();
+    for &root in roots {
+        collect_subview_markers(world, root, &mut markers);
+    }
+    for (entity, index) in markers {
+        let child = children
+            .get_mut(index)
+            .and_then(Option::take)
+            .unwrap_or_else(|| panic!("subview index {index} has no matching child view"));
+        child(world, entity)?;
+    }
+    Ok(())
+}
+
+fn collect_subview_markers(world: &mut World, entity: Entity, markers: &mut Vec<(Entity, usize)>) {
+    if let Some(marker) = world.entity_mut(entity).take::<SubViewIndex>() {
+        markers.push((entity, marker.0));
+    }
+    let children = world
+        .entity(entity)
+        .get::<Children>()
+        .map(|children| children.to_vec())
+        .unwrap_or_default();
+    for child in children {
+        collect_subview_markers(world, child, markers);
     }
 }
 
@@ -250,7 +374,11 @@ impl View for ViewDef {
         &self,
     ) -> impl FnMut(&mut World) -> Result<ViewInstance, BevyError> + Send + Sync + 'static {
         let view = self.clone();
-        move |world| view.spawn(world).map_err(Into::into)
+        move |world| view.spawn_root(world)
+    }
+
+    fn spawn_into(&self, world: &mut World, owner: Entity) -> Result<ViewInstance, BevyError> {
+        ViewDef::spawn_into(self, world, owner)
     }
 }
 

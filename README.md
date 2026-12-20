@@ -1,17 +1,28 @@
 # Leimi
 
-基于 Bevy ECS 和 BSN 的响应式声明式视图
+基于 Bevy ECS 和 BSN 的声明式视图
 
 ## 功能
 
 - `signal` / `memo` / `effect` 声明响应式，`memo` 和 `effect` 在依赖的 `signal` 变化时重新执行
 - 用 Bevy 自带的 `bsn!` / `bsn_list!` 描述场景
 - `view!` 把响应式声明和 BSN 场景组合在一起
+- 用 `>child()` 在 view 中嵌套其他 view
 
 ## 使用
 
 ```rust
 fn app() -> impl View {
+    view! {
+        bsn_list! {
+            Camera2d
+            --
+            >counter()
+        }
+    }
+}
+
+fn counter() -> impl View {
     view! {
         let count = signal(0u32);
         let doubled = memo(|ctx| *count.get(&ctx) * 2);
@@ -23,9 +34,7 @@ fn app() -> impl View {
             });
         });
 
-        bsn_list! {
-            Camera2d
-            --
+        bsn! {
             #container
             Node {
                 flex_direction: FlexDirection::Column,
@@ -60,5 +69,7 @@ fn main() {
 
 ## view! 和 bsn! 结合
 
-- `#text` 会在 view 里生成同名 `text`，用于获取bsn entity
-- `memo` / `effect` / `on` 的闭包会自动处理已知 handle 的 clone/move
+- `#text` 会在 view 里生成同名 `text`，用于获取 bsn entity
+- `memo` / `effect` / `on` 的闭包以及 `>child(...)` 的参数会自动处理捕获值的 clone/move
+- `>child()` 会在当前实体上挂载子 view
+- 父 view 的 handle 可以直接作为子 view 函数的参数传入

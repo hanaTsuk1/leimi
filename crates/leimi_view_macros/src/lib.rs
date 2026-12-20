@@ -1,9 +1,15 @@
-use std::{env, fs, path::PathBuf};
+use std::{env, fs, iter::Peekable, path::PathBuf};
 
 use proc_macro::TokenStream;
 use proc_macro2::{Delimiter, Group, Ident, Span, TokenStream as TokenStream2, TokenTree};
 use quote::{quote, quote_spanned};
-use syn::{Block, Expr, Pat, Stmt, Token, parse::Parser, punctuated::Punctuated, spanned::Spanned};
+use syn::{
+    Block, Expr, Pat, Stmt, Token,
+    parse::Parser,
+    punctuated::Punctuated,
+    spanned::Spanned,
+    visit::{self, Visit},
+};
 
 /// Builds a view from reactive declarations and a final `bsn!` or
 /// `bsn_list!` scene.
@@ -11,6 +17,10 @@ use syn::{Block, Expr, Pat, Stmt, Token, parse::Parser, punctuated::Punctuated, 
 /// Every `#Name` entry in the BSN scene creates a local `NodeHandle` named
 /// `Name` for the view code and automatically inserts a `BindNode` component
 /// that binds that handle to the entity.
+///
+/// Every `>child_view(args)` entry collects a child view and inserts a
+/// `SubViewIndex` marker on the current entity. The child view is spawned into
+/// that entity after the parent scene has been applied.
 #[proc_macro]
 pub fn view(input: TokenStream) -> TokenStream {
     match expand_view(input.into()) {
@@ -75,15 +85,24 @@ fn expand_view(input: TokenStream2) -> syn::Result<TokenStream2> {
         .collect::<Vec<_>>();
 
     let mut handles_in_scope = node_names.clone();
+    let mut local_names = node_names.clone();
     for statement in &mut statements {
-        rewrite_dsl_statement(statement, &mut handles_in_scope)?;
+        rewrite_dsl_statement(statement, &mut handles_in_scope, &local_names)?;
+        if let Stmt::Local(local) = statement {
+            collect_pat_bindings(&local.pat, &mut local_names);
+        }
     }
 
+    let mut child_statements = TokenStream2::new();
+    let mut child_count = 0usize;
     scene_macro.tokens = rewrite_bsn_tokens(
         scene_macro.tokens.clone(),
         &runtime,
         &node_bindings,
         &handles_in_scope,
+        &local_names,
+        &mut child_statements,
+        &mut child_count,
     )?;
     let final_expression = Expr::Macro(syn::ExprMacro {
         attrs: scene_attrs,
@@ -108,6 +127,7 @@ fn expand_view(input: TokenStream2) -> syn::Result<TokenStream2> {
         #constructor(move || {
             #handle_declarations
             #(#statements)*
+            #child_statements
             #final_expression
         })
     })
@@ -116,6 +136,7 @@ fn expand_view(input: TokenStream2) -> syn::Result<TokenStream2> {
 fn rewrite_dsl_statement(
     statement: &mut Stmt,
     handles_in_scope: &mut Vec<Ident>,
+    local_names: &[Ident],
 ) -> syn::Result<()> {
     match statement {
         Stmt::Local(local) => {
@@ -142,7 +163,7 @@ fn rewrite_dsl_statement(
                 let Expr::Call(call) = &mut *init.expr else {
                     return Ok(());
                 };
-                wrap_first_closure(&mut call.args, handles_in_scope)?;
+                wrap_first_closure(&mut call.args, handles_in_scope, local_names)?;
             }
             if let Some(name) = local_name {
                 remove_handle(handles_in_scope, &name);
@@ -159,7 +180,7 @@ fn rewrite_dsl_statement(
             let Expr::Call(call) = expression else {
                 return Ok(());
             };
-            wrap_first_closure(&mut call.args, handles_in_scope)?;
+            wrap_first_closure(&mut call.args, handles_in_scope, local_names)?;
         }
         _ => {}
     }
@@ -182,10 +203,12 @@ fn remove_handle(handles: &mut Vec<Ident>, name: &Ident) {
 fn wrap_first_closure(
     args: &mut Punctuated<Expr, Token![,]>,
     handles_in_scope: &[Ident],
+    local_names: &[Ident],
 ) -> syn::Result<()> {
     let Some(first) = args.first_mut() else {
         return Ok(());
     };
+    let outer_captures = collect_outer_captures(first, local_names);
     let Expr::Closure(closure) = first else {
         return Ok(());
     };
@@ -199,8 +222,105 @@ fn wrap_first_closure(
             let #handle = #handle.clone();
         }
     });
-    *first = syn::parse2(quote! { { #(#binds)* #closure } })?;
+    let outer_binds = outer_captures.iter().map(|capture| {
+        quote! {
+            #[allow(unused_variables)]
+            let #capture = #capture.clone();
+        }
+    });
+    *first = syn::parse2(quote! { { #(#binds)* #(#outer_binds)* #closure } })?;
     Ok(())
+}
+
+fn collect_pat_bindings(pat: &Pat, names: &mut Vec<Ident>) {
+    struct Collector<'a>(&'a mut Vec<Ident>);
+
+    impl<'ast> Visit<'ast> for Collector<'_> {
+        fn visit_pat_ident(&mut self, node: &'ast syn::PatIdent) {
+            if !self.0.iter().any(|name| name == &node.ident) {
+                self.0.push(node.ident.clone());
+            }
+            visit::visit_pat_ident(self, node);
+        }
+    }
+
+    let mut collector = Collector(names);
+    collector.visit_pat(pat);
+}
+
+fn collect_outer_captures(expr: &Expr, local_names: &[Ident]) -> Vec<Ident> {
+    struct BoundIdents {
+        names: Vec<Ident>,
+    }
+
+    impl<'ast> Visit<'ast> for BoundIdents {
+        fn visit_pat_ident(&mut self, node: &'ast syn::PatIdent) {
+            if !self.names.iter().any(|name| name == &node.ident) {
+                self.names.push(node.ident.clone());
+            }
+            visit::visit_pat_ident(self, node);
+        }
+    }
+
+    let mut bound = BoundIdents {
+        names: local_names.to_vec(),
+    };
+    bound.visit_expr(expr);
+
+    struct Captures<'a> {
+        bound: &'a [Ident],
+        captures: Vec<Ident>,
+    }
+
+    impl<'ast> Visit<'ast> for Captures<'_> {
+        fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
+            if let Some(ident) = simple_ident_path(node)
+                && !self.bound.iter().any(|name| name == ident)
+                && !self.captures.iter().any(|name| name == ident)
+                && !is_reserved_ident(ident)
+                && !is_uppercase_ident(ident)
+            {
+                self.captures.push(ident.clone());
+            }
+            visit::visit_expr_path(self, node);
+        }
+    }
+
+    let mut captures = Captures {
+        bound: &bound.names,
+        captures: Vec::new(),
+    };
+    captures.visit_expr(expr);
+    captures.captures
+}
+
+fn simple_ident_path(path_expr: &syn::ExprPath) -> Option<&Ident> {
+    if path_expr.qself.is_some() || !path_expr.attrs.is_empty() {
+        return None;
+    }
+    if path_expr.path.leading_colon.is_some() || path_expr.path.segments.len() != 1 {
+        return None;
+    }
+    let segment = path_expr.path.segments.first()?;
+    if !segment.arguments.is_empty() {
+        return None;
+    }
+    Some(&segment.ident)
+}
+
+fn is_reserved_ident(ident: &Ident) -> bool {
+    matches!(
+        ident.to_string().as_str(),
+        "self" | "Self" | "super" | "crate" | "true" | "false"
+    )
+}
+
+fn is_uppercase_ident(ident: &Ident) -> bool {
+    ident
+        .to_string()
+        .chars()
+        .next()
+        .is_some_and(|character| character.is_uppercase())
 }
 
 fn dsl_call_method(expression: &Expr) -> Option<Ident> {
@@ -259,11 +379,50 @@ fn rewrite_bsn_tokens(
     runtime: &TokenStream2,
     node_bindings: &[(Ident, Ident)],
     handles_in_scope: &[Ident],
+    local_names: &[Ident],
+    child_statements: &mut TokenStream2,
+    child_count: &mut usize,
 ) -> syn::Result<TokenStream2> {
     let mut output = TokenStream2::new();
     let mut tokens = tokens.into_iter().peekable();
+    let mut angle_depth = 0usize;
     while let Some(token) = tokens.next() {
         match token {
+            TokenTree::Punct(punct) if punct.as_char() == '<' => {
+                angle_depth += 1;
+                output.extend(std::iter::once(TokenTree::Punct(punct)));
+            }
+            TokenTree::Punct(punct) if punct.as_char() == '>' => {
+                if angle_depth > 0 {
+                    angle_depth -= 1;
+                    output.extend(std::iter::once(TokenTree::Punct(punct)));
+                } else {
+                    let (path, mut args) = parse_child_call(&mut tokens, punct.span())?;
+                    clone_handle_arguments(&mut args, handles_in_scope)?;
+                    let outer_captures = collect_outer_captures_from_args(&args, local_names);
+                    let child_call = if outer_captures.is_empty() {
+                        quote! { #path(#args) }
+                    } else {
+                        let bindings = outer_captures.iter().map(|capture| {
+                            quote! {
+                                let #capture = #capture.clone();
+                            }
+                        });
+                        quote! {{ #(#bindings)* #path(#args) }}
+                    };
+                    let child_ident = Ident::new(
+                        &format!("__leimi_child_{}", *child_count),
+                        Span::call_site(),
+                    );
+                    *child_count += 1;
+                    child_statements.extend(quote! {
+                        let #child_ident = #runtime::subview(#child_call);
+                    });
+                    output.extend(quote_spanned! { punct.span() =>
+                        #runtime::SubViewIndex(#child_ident)
+                    });
+                }
+            }
             TokenTree::Punct(ref punct) if punct.as_char() == '#' => {
                 let Some(TokenTree::Ident(_)) = tokens.peek() else {
                     output.extend(std::iter::once(token));
@@ -299,7 +458,7 @@ fn rewrite_bsn_tokens(
                 let parser = Punctuated::<Expr, Token![,]>::parse_terminated;
                 if let Ok(mut args) = parser.parse2(group.stream())
                     && matches!(args.first(), Some(Expr::Closure(_)))
-                    && wrap_first_closure(&mut args, handles_in_scope).is_ok()
+                    && wrap_first_closure(&mut args, handles_in_scope, local_names).is_ok()
                 {
                     output.extend(quote! { #ident });
                     let mut new_group = Group::new(Delimiter::Parenthesis, quote! { #args });
@@ -311,8 +470,15 @@ fn rewrite_bsn_tokens(
                 }
             }
             TokenTree::Group(group) if group.delimiter() == Delimiter::Bracket => {
-                let tokens =
-                    rewrite_bsn_tokens(group.stream(), runtime, node_bindings, handles_in_scope)?;
+                let tokens = rewrite_bsn_tokens(
+                    group.stream(),
+                    runtime,
+                    node_bindings,
+                    handles_in_scope,
+                    local_names,
+                    child_statements,
+                    child_count,
+                )?;
                 let mut new_group = Group::new(Delimiter::Bracket, tokens);
                 new_group.set_span(group.span());
                 output.extend(std::iter::once(TokenTree::Group(new_group)));
@@ -321,6 +487,110 @@ fn rewrite_bsn_tokens(
         }
     }
     Ok(output)
+}
+
+fn parse_child_call(
+    tokens: &mut Peekable<proc_macro2::token_stream::IntoIter>,
+    marker_span: Span,
+) -> syn::Result<(TokenStream2, Punctuated<Expr, Token![,]>)> {
+    let mut path = TokenStream2::new();
+
+    // Allow an optional leading `::`.
+    if matches!(tokens.peek(), Some(TokenTree::Punct(punct)) if punct.as_char() == ':') {
+        let first = tokens.next().unwrap();
+        let Some(TokenTree::Punct(second)) = tokens.next() else {
+            return Err(syn::Error::new(marker_span, "expected `::` after `>`"));
+        };
+        path.extend(quote! { #first #second });
+    }
+
+    let Some(TokenTree::Ident(segment)) = tokens.next() else {
+        return Err(syn::Error::new(
+            marker_span,
+            "expected a child view function after `>`",
+        ));
+    };
+    path.extend(quote! { #segment });
+
+    while matches!(tokens.peek(), Some(TokenTree::Punct(punct)) if punct.as_char() == ':') {
+        let Some(TokenTree::Punct(first)) = tokens.next() else {
+            unreachable!();
+        };
+        let Some(TokenTree::Punct(second)) = tokens.next() else {
+            return Err(syn::Error::new(
+                marker_span,
+                "expected `::` in child view path",
+            ));
+        };
+        if second.as_char() != ':' {
+            return Err(syn::Error::new(
+                marker_span,
+                "expected `::` in child view path",
+            ));
+        }
+        let Some(TokenTree::Ident(segment)) = tokens.next() else {
+            return Err(syn::Error::new(
+                marker_span,
+                "expected an identifier after `::` in child view path",
+            ));
+        };
+        path.extend(quote! { #first #second #segment });
+    }
+
+    let Some(TokenTree::Group(group)) = tokens.next() else {
+        return Err(syn::Error::new(
+            marker_span,
+            "expected child view arguments after `>`",
+        ));
+    };
+    if group.delimiter() != Delimiter::Parenthesis {
+        return Err(syn::Error::new(
+            group.span(),
+            "expected `>` to be followed by a child view function call",
+        ));
+    }
+    let args = Punctuated::<Expr, Token![,]>::parse_terminated.parse2(group.stream())?;
+    Ok((path, args))
+}
+
+fn clone_handle_arguments(
+    args: &mut Punctuated<Expr, Token![,]>,
+    handles: &[Ident],
+) -> syn::Result<()> {
+    for arg in args.iter_mut() {
+        let Expr::Path(path_expr) = arg else {
+            continue;
+        };
+        if !path_expr.attrs.is_empty()
+            || path_expr.qself.is_some()
+            || path_expr.path.leading_colon.is_some()
+            || path_expr.path.segments.len() != 1
+        {
+            continue;
+        }
+        let segment = path_expr.path.segments.first().unwrap();
+        if !segment.arguments.is_empty() || !handles.iter().any(|handle| handle == &segment.ident) {
+            continue;
+        }
+        let ident = &segment.ident;
+        *arg = syn::parse2(quote! { #ident.clone() })?;
+    }
+    Ok(())
+}
+
+fn collect_outer_captures_from_args(
+    args: &Punctuated<Expr, Token![,]>,
+    local_names: &[Ident],
+) -> Vec<Ident> {
+    let mut captures = Vec::new();
+    for arg in args {
+        for capture in collect_outer_captures(arg, local_names) {
+            if !captures.iter().any(|existing| existing == &capture) {
+                captures.push(capture);
+            }
+        }
+    }
+    captures
 }
 
 fn runtime_path() -> TokenStream2 {

@@ -6,10 +6,10 @@ pub type NodeHandle = EntityHandle;
 
 /// Binds the entity this component is inserted on to the wrapped handle.
 #[derive(Component, Default, Clone)]
-#[component(on_add = on_add_bind_node)]
+#[component(on_insert = on_insert_bind_node)]
 pub struct BindNode(pub NodeHandle);
 
-fn on_add_bind_node(world: DeferredWorld, context: HookContext) {
+fn on_insert_bind_node(world: DeferredWorld, context: HookContext) {
     let handle = world
         .entity(context.entity)
         .get::<BindNode>()
