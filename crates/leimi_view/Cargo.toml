@@ -5,10 +5,20 @@ edition = "2024"
 
 [dependencies]
 bevy_app = "0.20.1"
+bevy_asset = { version = "0.20.1", optional = true }
 bevy_ecs = "0.20.1"
+bevy_math = { version = "0.20.1", optional = true }
 bevy_scene = "0.20.1"
+bevy_text = { version = "0.20.1", optional = true }
+bevy_ui = { version = "0.20.1", optional = true }
 leimi_reactivity = { path = "../leimi_reactivity" }
 leimi_view_macros = { path = "../leimi_view_macros" }
 
+[features]
+default = ["asset", "ui"]
+asset = ["dep:bevy_asset"]
+ui = ["asset", "dep:bevy_math", "dep:bevy_text", "dep:bevy_ui"]
+
 [dev-dependencies]
 bevy_asset = "0.20.1"
+bevy_image = "0.20.1"

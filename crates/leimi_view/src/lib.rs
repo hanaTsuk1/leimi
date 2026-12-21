@@ -1,8 +1,10 @@
+mod bind;
 mod condition;
 mod list;
 mod node;
 mod view;
 
+pub use bind::*;
 pub use condition::*;
 pub use list::*;
 pub use node::*;

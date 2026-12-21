@@ -8,7 +8,7 @@ use bevy::{
     ui::{FlexDirection, Node, UiRect, px, widget::Text},
     ui_widgets::Button,
 };
-use leimi::{LeimiPlugin, Signal, SpawnViewSystem, View, effect, signal, view};
+use leimi::{LeimiPlugin, Signal, SpawnViewSystem, View, bind, signal, view};
 
 fn main() {
     App::new()
@@ -31,13 +31,6 @@ fn counter() -> impl View {
     view! {
         let count = signal(0u32);
 
-        effect(|mut ctx| {
-            let value = *count.get(&ctx);
-            ctx.set_component::<Text>(text.get_entity(), |text| {
-                text.0 = value.to_string();
-            });
-        });
-
         bsn! {
             #container
             Node {
@@ -46,7 +39,7 @@ fn counter() -> impl View {
             }
             Children [
                 #text
-                Text("")
+                Text(bind(count))
                 --
                 #button
                 Button

@@ -2,7 +2,7 @@ use std::{env, fs, iter::Peekable, path::PathBuf};
 
 use proc_macro::TokenStream;
 use proc_macro2::{Delimiter, Group, Ident, Span, TokenStream as TokenStream2, TokenTree};
-use quote::{quote, quote_spanned};
+use quote::{ToTokens, quote, quote_spanned};
 use syn::{
     Attribute, Block, Expr, Pat, Stmt, Token,
     parse::Parser,
@@ -31,6 +31,16 @@ use syn::{
 /// source must be a `KeyedList` (normally from [`KeyedListExt::keyed`]). The
 /// body is a single scene item and receives the item as a
 /// `ReadSignalHandle<_>`.
+///
+/// `field: bind(source)` inside a component patch binds that field to a
+/// reactive source. `bind` is an ordinary function exported by `leimi_view`
+/// and `leimi`; import it in the same scope as `view!`. The source must be a
+/// `SignalHandle` or `ReadSignalHandle` (or another type implementing
+/// `ReactiveSource`). The field is left at its template default in the scene
+/// and a generated effect calls the imported `bind` function and assigns the
+/// converted value. Conversions are resolved by the `BindValue` trait in
+/// `leimi_view`. Tuple components accept the same syntax for trailing fields,
+/// e.g. `Text(bind(count))`.
 #[proc_macro]
 pub fn view(input: TokenStream) -> TokenStream {
     match expand_view(input.into()) {
@@ -113,11 +123,19 @@ fn expand_recipe(
     outer_handles: &[Ident],
 ) -> syn::Result<RecipeOutput> {
     let raw_scene_tokens = scene_macro.tokens.clone();
+    let mut binding_extraction = BindingExtraction::default();
+    let binding_tokens = if is_scene_list {
+        rewrite_scene_list_bindings(scene_macro.tokens.clone(), &mut binding_extraction)?
+    } else {
+        rewrite_scene_item_bindings(scene_macro.tokens.clone(), &mut binding_extraction)?
+    };
+    let bindings = binding_extraction.bindings;
+
     let mut extraction = Extraction::default();
     let tokens = if is_scene_list {
-        extract_scene_list(runtime, scene_macro.tokens.clone(), true, &mut extraction)?
+        extract_scene_list(runtime, binding_tokens, true, &mut extraction)?
     } else {
-        extract_scene(runtime, scene_macro.tokens.clone(), &mut extraction)?
+        extract_scene(runtime, binding_tokens, &mut extraction)?
     };
 
     let mut outer_token_names = Vec::new();
@@ -166,6 +184,19 @@ fn expand_recipe(
         component_capture_bindings.extend(quote! {
             #[allow(unused_variables)]
             let #capture = #capture.clone();
+        });
+    }
+
+    let binding_code = generate_binding_effects(runtime, &bindings, &local_names, &mut captures)?;
+    let mut binding_declarations = TokenStream2::new();
+    for target in &binding_extraction.targets {
+        let handle = binding_handle_ident(*target);
+        let marker = binding_marker_ident(*target);
+        binding_declarations.extend(quote! {
+            #[allow(unused_variables)]
+            let #handle = #runtime::NodeHandle::new();
+            #[allow(unused_variables)]
+            let #marker = #runtime::BindNode(#handle.clone());
         });
     }
 
@@ -417,10 +448,12 @@ fn expand_recipe(
 
     let body = quote! {
         #handle_declarations
+        #binding_declarations
         #component_capture_bindings
         #(#statements)*
         #conditional_code
         #child_statements
+        #binding_code
         #final_expression
     };
 
@@ -1506,4 +1539,555 @@ fn has_dependency(manifest: &toml_edit::DocumentMut, name: &str) -> bool {
                 .and_then(|table| table.get(name))
                 .is_some()
         })
+}
+
+#[derive(Default)]
+struct BindingExtraction {
+    bindings: Vec<Binding>,
+    targets: Vec<usize>,
+    next_component: usize,
+    next_target: usize,
+}
+
+struct Binding {
+    component_id: usize,
+    target: Ident,
+    component: TokenStream2,
+    field: TokenStream2,
+    bind_path: TokenStream2,
+    source: TokenStream2,
+}
+
+fn binding_handle_ident(id: usize) -> Ident {
+    Ident::new(&format!("__leimi_bind_handle_{id}"), Span::call_site())
+}
+
+fn binding_marker_ident(id: usize) -> Ident {
+    Ident::new(&format!("__leimi_bind_marker_{id}"), Span::call_site())
+}
+
+fn generate_binding_effects(
+    runtime: &TokenStream2,
+    bindings: &[Binding],
+    local_names: &[Ident],
+    captures: &mut Vec<Ident>,
+) -> syn::Result<TokenStream2> {
+    let mut groups: Vec<(usize, Vec<&Binding>)> = Vec::new();
+    for binding in bindings {
+        if let Some((_, group)) = groups
+            .iter_mut()
+            .find(|(id, _)| *id == binding.component_id)
+        {
+            group.push(binding);
+        } else {
+            groups.push((binding.component_id, vec![binding]));
+        }
+    }
+
+    let mut code = TokenStream2::new();
+    for (id, group) in groups {
+        let handle = &group[0].target;
+        let component = &group[0].component;
+
+        for binding in &group {
+            let source = syn::parse2::<Expr>(binding.source.clone())?;
+            for capture in collect_outer_captures(&source, local_names) {
+                add_capture(captures, capture);
+            }
+        }
+
+        let mut source_declarations = TokenStream2::new();
+        let mut value_declarations = TokenStream2::new();
+        let mut assignments = TokenStream2::new();
+        for (index, binding) in group.iter().enumerate() {
+            let source_ident = Ident::new(
+                &format!("__leimi_bind_source_{id}_{index}"),
+                Span::call_site(),
+            );
+            let value = Ident::new(
+                &format!("__leimi_bind_value_{id}_{index}"),
+                Span::call_site(),
+            );
+            let bind_path = &binding.bind_path;
+            let source = &binding.source;
+            let field = &binding.field;
+            source_declarations.extend(quote! {
+                let #source_ident = #bind_path((#source).clone());
+            });
+            value_declarations.extend(quote! {
+                let #value = #runtime::BindValue::from_signal(
+                    &__leimi_ctx,
+                    #runtime::ReactiveSource::read(&#source_ident, &__leimi_ctx),
+                );
+            });
+            assignments.extend(quote! {
+                __leimi_component.#field = #value;
+            });
+        }
+
+        code.extend(quote! {
+            #runtime::effect({
+                #source_declarations
+                let #handle = #handle.clone();
+                move |mut __leimi_ctx| {
+                    #value_declarations
+                    __leimi_ctx.set_component::<#component>(
+                        #handle.get_entity(),
+                        move |__leimi_component| {
+                            #assignments
+                        },
+                    );
+                }
+            });
+        });
+    }
+    Ok(code)
+}
+
+fn rewrite_scene_list_bindings(
+    tokens: TokenStream2,
+    extraction: &mut BindingExtraction,
+) -> syn::Result<TokenStream2> {
+    let mut output = TokenStream2::new();
+    for (item, separator) in split_scene_list_tokens(tokens) {
+        let processed = if item_starts_with_branch(&item) {
+            item
+        } else {
+            rewrite_scene_item_bindings(item, extraction)?
+        };
+        output.extend(processed);
+        if let Some(separator) = separator {
+            output.extend(separator);
+        }
+    }
+    Ok(output)
+}
+
+fn item_starts_with_branch(item: &TokenStream2) -> bool {
+    matches!(
+        item.clone().into_iter().next(),
+        Some(TokenTree::Ident(ident)) if ident == "if" || ident == "for"
+    )
+}
+
+fn split_scene_list_tokens(tokens: TokenStream2) -> Vec<(TokenStream2, Option<TokenStream2>)> {
+    let mut items = Vec::new();
+    let mut item = TokenStream2::new();
+    let mut iterator = tokens.into_iter().peekable();
+
+    while let Some(token) = iterator.next() {
+        let separator = match &token {
+            TokenTree::Punct(punct) if punct.as_char() == ',' => {
+                Some(TokenStream2::from(token.clone()))
+            }
+            TokenTree::Punct(punct)
+                if punct.as_char() == '-'
+                    && matches!(
+                        iterator.peek(),
+                        Some(TokenTree::Punct(next)) if next.as_char() == '-'
+                    ) =>
+            {
+                let next = iterator.next().expect("peeked token disappeared");
+                let mut separator = TokenStream2::new();
+                separator.extend([token.clone(), next]);
+                Some(separator)
+            }
+            _ => None,
+        };
+
+        if let Some(separator) = separator {
+            items.push((std::mem::take(&mut item), Some(separator)));
+        } else {
+            item.extend(std::iter::once(token));
+        }
+    }
+    if !item.is_empty() || items.is_empty() {
+        items.push((item, None));
+    }
+    items
+}
+
+fn rewrite_scene_item_bindings(
+    tokens: TokenStream2,
+    extraction: &mut BindingExtraction,
+) -> syn::Result<TokenStream2> {
+    let tokens = tokens.into_iter().collect::<Vec<_>>();
+    let mut output = TokenStream2::new();
+    let item_name = find_item_name(&tokens);
+    let mut target: Option<Ident> = None;
+    let mut marker: Option<Ident> = None;
+    let mut skip_next_path = false;
+    let mut index = 0;
+
+    while index < tokens.len() {
+        let token = tokens[index].clone();
+        match token {
+            TokenTree::Punct(ref punct) if punct.as_char() == '@' || punct.as_char() == '~' => {
+                skip_next_path = true;
+                output.extend(std::iter::once(token));
+                index += 1;
+            }
+            TokenTree::Punct(ref punct) if punct.as_char() == '#' => {
+                output.extend(std::iter::once(token));
+                index += 1;
+                if let Some(TokenTree::Ident(_)) = tokens.get(index) {
+                    output.extend(std::iter::once(tokens[index].clone()));
+                    index += 1;
+                }
+            }
+            TokenTree::Ident(_) => {
+                let start = index;
+                let end = consume_path(&tokens, start);
+                let path = tokens[start..end].iter().cloned().collect::<TokenStream2>();
+                if skip_next_path {
+                    skip_next_path = false;
+                    output.extend(path);
+                    if let Some(TokenTree::Group(group)) = tokens.get(end) {
+                        output.extend(std::iter::once(TokenTree::Group(group.clone())));
+                        index = end + 1;
+                    } else {
+                        index = end;
+                    }
+                    continue;
+                }
+                match tokens.get(end) {
+                    Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Brace => {
+                        if let Some((fields, found)) = rewrite_component_fields(group)? {
+                            let component_id = extraction.next_component;
+                            extraction.next_component += 1;
+                            let target = ensure_item_target(
+                                extraction,
+                                item_name.as_ref(),
+                                &mut target,
+                                &mut marker,
+                            );
+                            for binding in found {
+                                extraction.bindings.push(Binding {
+                                    component_id,
+                                    target: target.clone(),
+                                    component: path.clone(),
+                                    field: binding.field.into_token_stream(),
+                                    bind_path: binding.call.path,
+                                    source: binding.call.source,
+                                });
+                            }
+                            output.extend(path);
+                            let mut new_group = Group::new(Delimiter::Brace, fields);
+                            new_group.set_span(group.span());
+                            output.extend(std::iter::once(TokenTree::Group(new_group)));
+                        } else {
+                            output.extend(path);
+                            output.extend(std::iter::once(TokenTree::Group(group.clone())));
+                        }
+                        index = end + 1;
+                    }
+                    Some(TokenTree::Group(group))
+                        if group.delimiter() == Delimiter::Parenthesis && path_is_type(&path) =>
+                    {
+                        if let Some(rewritten) = rewrite_tuple_arguments(group)? {
+                            let component_id = extraction.next_component;
+                            extraction.next_component += 1;
+                            let target = ensure_item_target(
+                                extraction,
+                                item_name.as_ref(),
+                                &mut target,
+                                &mut marker,
+                            );
+                            for (index, call) in rewritten.found {
+                                extraction.bindings.push(Binding {
+                                    component_id,
+                                    target: target.clone(),
+                                    component: path.clone(),
+                                    field: TokenStream2::from(TokenTree::Literal(
+                                        proc_macro2::Literal::usize_unsuffixed(index),
+                                    )),
+                                    bind_path: call.path,
+                                    source: call.source,
+                                });
+                            }
+                            output.extend(path);
+                            if rewritten.has_arguments {
+                                let mut new_group =
+                                    Group::new(Delimiter::Parenthesis, rewritten.arguments);
+                                new_group.set_span(group.span());
+                                output.extend(std::iter::once(TokenTree::Group(new_group)));
+                            }
+                        } else {
+                            output.extend(path);
+                            output.extend(std::iter::once(TokenTree::Group(group.clone())));
+                        }
+                        index = end + 1;
+                    }
+                    Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Bracket => {
+                        output.extend(path);
+                        let inner = rewrite_scene_list_bindings(group.stream(), extraction)?;
+                        let mut new_group = Group::new(Delimiter::Bracket, inner);
+                        new_group.set_span(group.span());
+                        output.extend(std::iter::once(TokenTree::Group(new_group)));
+                        index = end + 1;
+                    }
+                    _ => {
+                        output.extend(path);
+                        index = end;
+                    }
+                }
+            }
+            TokenTree::Group(group) if group.delimiter() == Delimiter::Bracket => {
+                let inner = rewrite_scene_list_bindings(group.stream(), extraction)?;
+                let mut new_group = Group::new(Delimiter::Bracket, inner);
+                new_group.set_span(group.span());
+                output.extend(std::iter::once(TokenTree::Group(new_group)));
+                index += 1;
+            }
+            other => {
+                output.extend(std::iter::once(other));
+                index += 1;
+            }
+        }
+    }
+
+    let mut result = TokenStream2::new();
+    if let Some(marker) = marker {
+        result.extend(std::iter::once(TokenTree::Ident(marker)));
+    }
+    result.extend(output);
+    Ok(result)
+}
+
+fn find_item_name(tokens: &[TokenTree]) -> Option<Ident> {
+    for (index, token) in tokens.iter().enumerate() {
+        if matches!(token, TokenTree::Punct(punct) if punct.as_char() == '#')
+            && let Some(TokenTree::Ident(name)) = tokens.get(index + 1)
+        {
+            return Some(name.clone());
+        }
+    }
+    None
+}
+
+fn ensure_item_target(
+    extraction: &mut BindingExtraction,
+    item_name: Option<&Ident>,
+    target: &mut Option<Ident>,
+    marker: &mut Option<Ident>,
+) -> Ident {
+    if let Some(target) = target {
+        return target.clone();
+    }
+    let ident = if let Some(name) = item_name {
+        name.clone()
+    } else {
+        let id = extraction.next_target;
+        extraction.next_target += 1;
+        extraction.targets.push(id);
+        *marker = Some(binding_marker_ident(id));
+        binding_handle_ident(id)
+    };
+    *target = Some(ident.clone());
+    ident
+}
+
+fn consume_path(tokens: &[TokenTree], start: usize) -> usize {
+    let mut index = start;
+    if !matches!(tokens.get(index), Some(TokenTree::Ident(_))) {
+        return start;
+    }
+    index += 1;
+    loop {
+        if matches!(tokens.get(index), Some(TokenTree::Punct(punct)) if punct.as_char() == ':')
+            && matches!(
+                tokens.get(index + 1),
+                Some(TokenTree::Punct(punct)) if punct.as_char() == ':'
+            )
+            && matches!(tokens.get(index + 2), Some(TokenTree::Ident(_)))
+        {
+            index += 3;
+            continue;
+        }
+        if matches!(tokens.get(index), Some(TokenTree::Punct(punct)) if punct.as_char() == '<') {
+            let mut depth = 0usize;
+            while index < tokens.len() {
+                if let TokenTree::Punct(punct) = &tokens[index] {
+                    match punct.as_char() {
+                        '<' => depth += 1,
+                        '>' => {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                index += 1;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                index += 1;
+            }
+            break;
+        }
+        break;
+    }
+    index
+}
+
+struct BindCall {
+    path: TokenStream2,
+    source: TokenStream2,
+}
+
+struct FieldBinding {
+    field: Ident,
+    call: BindCall,
+}
+
+fn rewrite_component_fields(
+    group: &Group,
+) -> syn::Result<Option<(TokenStream2, Vec<FieldBinding>)>> {
+    let segments = split_comma_segments(group.stream());
+    let mut found = Vec::new();
+    let mut remaining = Vec::new();
+
+    for segment in segments {
+        if let Some(binding) = parse_bind_field(&segment) {
+            found.push(binding);
+        } else {
+            remaining.push(segment);
+        }
+    }
+
+    if found.is_empty() {
+        return Ok(None);
+    }
+
+    let mut fields = TokenStream2::new();
+    for (index, field) in remaining.into_iter().enumerate() {
+        if index > 0 {
+            fields.extend(quote! { , });
+        }
+        fields.extend(field);
+    }
+    Ok(Some((fields, found)))
+}
+
+fn split_comma_segments(tokens: TokenStream2) -> Vec<TokenStream2> {
+    let mut segments = Vec::new();
+    let mut segment = TokenStream2::new();
+    for token in tokens {
+        if matches!(&token, TokenTree::Punct(punct) if punct.as_char() == ',') {
+            if !segment.is_empty() {
+                segments.push(std::mem::take(&mut segment));
+            }
+        } else {
+            segment.extend(std::iter::once(token));
+        }
+    }
+    if !segment.is_empty() {
+        segments.push(segment);
+    }
+    segments
+}
+
+fn parse_bind_field(segment: &TokenStream2) -> Option<FieldBinding> {
+    let tokens = segment.clone().into_iter().collect::<Vec<_>>();
+    let Some(TokenTree::Ident(field)) = tokens.first() else {
+        return None;
+    };
+    if !matches!(tokens.get(1), Some(TokenTree::Punct(punct)) if punct.as_char() == ':') {
+        return None;
+    }
+    let rest = tokens[2..].iter().cloned().collect::<TokenStream2>();
+    let call = parse_bind_call(rest)?;
+    Some(FieldBinding {
+        field: field.clone(),
+        call,
+    })
+}
+
+fn parse_bind_call(tokens: TokenStream2) -> Option<BindCall> {
+    let tokens = tokens.into_iter().collect::<Vec<_>>();
+    let (group, path_tokens) = tokens.split_last()?;
+    let TokenTree::Group(group) = group else {
+        return None;
+    };
+    if group.delimiter() != Delimiter::Parenthesis {
+        return None;
+    }
+    let Some(TokenTree::Ident(name)) = path_tokens.last() else {
+        return None;
+    };
+    if name != "bind" {
+        return None;
+    }
+    let path = path_tokens.iter().cloned().collect::<TokenStream2>();
+    syn::parse2::<syn::Path>(path.clone()).ok()?;
+    Some(BindCall {
+        path,
+        source: group.stream(),
+    })
+}
+
+fn path_is_type(path: &TokenStream2) -> bool {
+    path.clone()
+        .into_iter()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .find_map(|token| match token {
+            TokenTree::Ident(ident) => Some(ident),
+            _ => None,
+        })
+        .is_some_and(|ident| {
+            ident
+                .to_string()
+                .chars()
+                .next()
+                .is_some_and(|character| character.is_uppercase())
+        })
+}
+
+struct TupleRewrite {
+    arguments: TokenStream2,
+    has_arguments: bool,
+    found: Vec<(usize, BindCall)>,
+}
+
+fn rewrite_tuple_arguments(group: &Group) -> syn::Result<Option<TupleRewrite>> {
+    let segments = split_comma_segments(group.stream());
+    let mut found = Vec::new();
+    let mut first_bound = None;
+
+    for (index, segment) in segments.iter().enumerate() {
+        if let Some(source) = parse_bind_argument(segment) {
+            if first_bound.is_none() {
+                first_bound = Some(index);
+            }
+            found.push((index, source));
+        } else if first_bound.is_some() {
+            return Err(syn::Error::new(
+                segment.span(),
+                "tuple component bindings must apply to trailing fields",
+            ));
+        }
+    }
+
+    let Some(first_bound) = first_bound else {
+        return Ok(None);
+    };
+
+    let mut arguments = TokenStream2::new();
+    for (index, segment) in segments.iter().take(first_bound).enumerate() {
+        if index > 0 {
+            arguments.extend(quote! { , });
+        }
+        arguments.extend(segment.clone());
+    }
+
+    Ok(Some(TupleRewrite {
+        arguments,
+        has_arguments: first_bound > 0,
+        found,
+    }))
+}
+
+fn parse_bind_argument(segment: &TokenStream2) -> Option<BindCall> {
+    parse_bind_call(segment.clone())
 }

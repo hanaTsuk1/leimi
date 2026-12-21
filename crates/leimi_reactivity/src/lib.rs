@@ -187,6 +187,24 @@ impl<'qw, 'qs, 'cw, 'cs, 'a> EffectContext<'qw, 'qs, 'cw, 'cs, 'a> {
         }
     }
 
+    /// Reads a world resource while an effect or memo is running.
+    ///
+    /// This is the escape hatch for bindings that need world context, such as
+    /// loading an asset from a path. Prefer this over exposing the world to
+    /// callers.
+    #[track_caller]
+    pub fn resource<R: Resource>(&self) -> &R {
+        if let Some(resource) = self.try_resource() {
+            resource
+        } else {
+            panic!("failed to find the `{}` resource", type_name::<R>());
+        }
+    }
+
+    pub fn try_resource<R: Resource>(&self) -> Option<&R> {
+        unsafe { self.unsafe_world.get_resource::<R>() }
+    }
+
     #[track_caller]
     pub fn try_get_component<T: Component>(&self, entity: Entity) -> Option<&T> {
         if self.is_forbidden_component::<T>() {
@@ -199,7 +217,7 @@ impl<'qw, 'qs, 'cw, 'cs, 'a> EffectContext<'qw, 'qs, 'cw, 'cs, 'a> {
     pub fn set_component<T: Component<Mutability = Mutable>>(
         &mut self,
         entity: Entity,
-        cb: impl Fn(&mut T),
+        cb: impl FnOnce(&mut T),
     ) {
         if let Some(mut value) = self.try_get_component_mut::<T>(entity) {
             cb(&mut value);

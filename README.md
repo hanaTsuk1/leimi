@@ -10,6 +10,7 @@
 - 用 `>child()` 在 view 中嵌套其他 view
 - 用 `if` / `else if` / `else` 条件渲染子项
 - 用 `for ... in ...keyed(...)` 渲染 keyed 列表
+- 用 `bind(signal)` 直接绑定组件属性
 
 ## 使用
 
@@ -27,14 +28,6 @@ fn app() -> impl View {
 fn counter() -> impl View {
     view! {
         let count = signal(0u32);
-        let doubled = memo(|ctx| *count.get(&ctx) * 2);
-
-        effect(|mut ctx| {
-            let value = *doubled.get(&ctx);
-            ctx.set_component::<Text>(text.get_entity(), |text| {
-                text.0 = value.to_string();
-            });
-        });
 
         bsn! {
             #container
@@ -44,7 +37,7 @@ fn counter() -> impl View {
             }
             Children [
                 #text
-                Text("")
+                Text(bind(count))
                 --
                 #button
                 Button
@@ -69,6 +62,30 @@ fn main() {
 }
 ```
 
+
+## 属性绑定
+
+```rust
+fn card() -> impl View {
+    view! {
+        let title = signal("Hello".to_string());
+        let image_path = signal("ui/card.png".to_string());
+
+        bsn! {
+            #text
+            Text(bind(title))
+
+            #portrait
+            ImageNode {
+                image: bind(image_path),
+            }
+        }
+    }
+}
+```
+
+Bevy 内置组件（`Text`、`ImageNode`、`TextFont` 等）可直接使用；类型转换由 `BindValue` 处理，已内置常见 UI/文本类型。
+具名字段和元组字段都支持；元组组件里 `bind` 参数后面不能再跟普通参数。
 
 ## 条件渲染
 
