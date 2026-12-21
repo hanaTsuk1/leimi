@@ -3,9 +3,18 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use bevy_ecs::entity::Entity;
+use bevy_ecs::{entity::Entity, world::World};
 
-use crate::EffectContext;
+use crate::{EffectContext, Signal};
+
+/// Reading a reactive value through an [`EffectContext`].
+///
+/// This is the common interface shared by [`SignalHandle`] and
+/// [`ReadSignalHandle`].
+///
+pub trait ReactiveValue<T> {
+    fn get<'ctx>(&self, ctx: &'ctx EffectContext) -> &'ctx T;
+}
 
 /// A cloneable reference to an entity that may not exist yet.
 ///
@@ -109,6 +118,20 @@ impl<T> SignalHandle<T> {
     pub fn try_get_entity(&self) -> Option<Entity> {
         self.entity.try_get_entity()
     }
+
+    /// Returns a read-only handle to the same signal.
+    pub fn read(&self) -> ReadSignalHandle<T> {
+        ReadSignalHandle {
+            entity: self.entity.clone(),
+            marker: PhantomData,
+        }
+    }
+}
+
+impl<T> From<SignalHandle<T>> for ReadSignalHandle<T> {
+    fn from(handle: SignalHandle<T>) -> Self {
+        handle.read()
+    }
 }
 
 impl<T: 'static> SignalHandle<T> {
@@ -123,5 +146,82 @@ impl<T: 'static> SignalHandle<T> {
     #[track_caller]
     pub fn set(&self, ctx: &mut EffectContext, function: impl Fn(&mut T)) {
         ctx.set(self.get_entity(), function);
+    }
+}
+
+impl<T: 'static> ReactiveValue<T> for SignalHandle<T> {
+    fn get<'ctx>(&self, ctx: &'ctx EffectContext) -> &'ctx T {
+        SignalHandle::get(self, ctx)
+    }
+}
+
+/// A typed read-only handle to a reactive value entity.
+///
+/// This handle is returned by memos and by list item props. It can read a
+/// value through [`EffectContext`] or [`peek`](Self::peek), but it cannot write
+/// to it. Use [`SignalHandle`] when a view needs to mutate a value.
+pub struct ReadSignalHandle<T> {
+    entity: EntityHandle,
+    marker: PhantomData<fn() -> T>,
+}
+
+impl<T> Clone for ReadSignalHandle<T> {
+    fn clone(&self) -> Self {
+        Self {
+            entity: self.entity.clone(),
+            marker: PhantomData,
+        }
+    }
+}
+
+impl<T> Default for ReadSignalHandle<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> ReadSignalHandle<T> {
+    pub fn new() -> Self {
+        Self {
+            entity: EntityHandle::new(),
+            marker: PhantomData,
+        }
+    }
+
+    pub fn from_entity(entity: Entity) -> Self {
+        Self {
+            entity: EntityHandle::from_entity(entity),
+            marker: PhantomData,
+        }
+    }
+
+    /// Binds this handle to `entity`.
+    ///
+    /// # Panics
+    /// Panics if the handle is already bound to another entity.
+    #[track_caller]
+    pub fn bind(&self, entity: Entity) {
+        self.entity.bind(entity);
+    }
+}
+
+impl<T: 'static> ReadSignalHandle<T> {
+    /// Reads the value and registers it as a dependency of the currently
+    /// running effect or memo.
+    #[track_caller]
+    pub fn get<'ctx>(&self, ctx: &'ctx EffectContext) -> &'ctx T {
+        ctx.get(self.entity.get_entity())
+    }
+
+    /// Reads the current value outside of a reactive context.
+    pub fn peek<'a>(&self, world: &'a World) -> Option<&'a T> {
+        let entity = self.entity.try_get_entity()?;
+        world.get::<Signal>(entity)?.try_get::<T>()
+    }
+}
+
+impl<T: 'static> ReactiveValue<T> for ReadSignalHandle<T> {
+    fn get<'ctx>(&self, ctx: &'ctx EffectContext) -> &'ctx T {
+        ReadSignalHandle::get(self, ctx)
     }
 }

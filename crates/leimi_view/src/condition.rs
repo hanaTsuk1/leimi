@@ -1,4 +1,4 @@
-use leimi_reactivity::{EffectContext, SignalHandle};
+use leimi_reactivity::{EffectContext, ReadSignalHandle, SignalHandle};
 
 /// A reactive boolean condition.
 ///
@@ -41,6 +41,12 @@ impl IntoCondition for bool {
 }
 
 impl IntoCondition for SignalHandle<bool> {
+    fn into_condition(self) -> Condition {
+        Condition::new(move |ctx| *self.get(ctx))
+    }
+}
+
+impl IntoCondition for ReadSignalHandle<bool> {
     fn into_condition(self) -> Condition {
         Condition::new(move |ctx| *self.get(ctx))
     }

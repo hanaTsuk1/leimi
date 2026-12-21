@@ -12,7 +12,7 @@ use bevy_ecs::{
 };
 use bevy_scene::{EntityWorldMutSceneExt, Scene, SceneList, WorldSceneExt};
 use leimi_reactivity::{
-    ApplyEffectSet, EffectContext, IntoSignal, ReactivitySchedule, Signal, SignalHandle,
+    ApplyEffectSet, EffectContext, IntoSignal, ReactivitySchedule, ReadSignalHandle, SignalHandle,
     SignalValue, WorldReactivityExt,
 };
 
@@ -62,11 +62,11 @@ impl ViewBuilder {
         handle
     }
 
-    pub fn memo<T: SignalValue, F>(&mut self, mut function: F) -> SignalHandle<T>
+    pub fn memo<T: SignalValue, F>(&mut self, mut function: F) -> ReadSignalHandle<T>
     where
         F: FnMut(EffectContext) -> T + Send + Sync + 'static,
     {
-        let handle = SignalHandle::new();
+        let handle = ReadSignalHandle::new();
         let bound = handle.clone();
         self.state.push(Box::new(move |world, owner| {
             let entity = world
@@ -86,7 +86,11 @@ impl ViewBuilder {
         }));
     }
 
-    fn add_conditional(&mut self, condition: SignalHandle<usize>, branches: Vec<ViewDef>) -> usize {
+    fn add_conditional(
+        &mut self,
+        condition: ReadSignalHandle<usize>,
+        branches: Vec<ViewDef>,
+    ) -> usize {
         let index = self.conditionals.len();
         self.conditionals.push(ConditionalDef {
             condition,
@@ -160,10 +164,10 @@ pub fn signal<T: SignalValue>(value: T) -> SignalHandle<T> {
     with_current_builder(|builder| builder.signal(value))
 }
 
-/// Declares a memo and returns its handle.
+/// Declares a memo and returns its read-only handle.
 ///
 /// Must be called while a [`ViewDef`] recipe is running.
-pub fn memo<T: SignalValue, F>(function: F) -> SignalHandle<T>
+pub fn memo<T: SignalValue, F>(function: F) -> ReadSignalHandle<T>
 where
     F: FnMut(EffectContext) -> T + Send + Sync + 'static,
 {
@@ -191,7 +195,7 @@ pub fn subview<V: View>(view: V) -> usize {
 /// `condition` must produce a branch index, where an index outside of
 /// `branches` means that no branch is mounted.
 #[doc(hidden)]
-pub fn conditional(condition: SignalHandle<usize>, branches: Vec<ViewDef>) -> usize {
+pub fn conditional(condition: ReadSignalHandle<usize>, branches: Vec<ViewDef>) -> usize {
     with_current_builder(|builder| builder.add_conditional(condition, branches))
 }
 
@@ -475,7 +479,7 @@ impl ViewInstance {
 }
 
 struct ConditionalDef {
-    condition: SignalHandle<usize>,
+    condition: ReadSignalHandle<usize>,
     branches: Vec<ViewDef>,
 }
 
@@ -515,7 +519,7 @@ impl ViewScope {
 }
 
 struct ConditionalSlot {
-    condition: SignalHandle<usize>,
+    condition: ReadSignalHandle<usize>,
     branches: Vec<ViewDef>,
     placement: SlotPlacement,
     initial: Option<Entity>,
@@ -665,9 +669,7 @@ fn apply_view_conditionals(world: &mut World) -> Result<(), BevyError> {
 fn desired_branch(world: &World, owner: Entity, slot_index: usize) -> Option<Option<usize>> {
     let scope = world.get::<ViewScope>(owner)?;
     let slot = scope.slots.get(slot_index)?;
-    let condition_entity = slot.condition.try_get_entity()?;
-    let signal = world.get::<Signal>(condition_entity)?;
-    let index = signal.try_get::<usize>().copied()?;
+    let index = *slot.condition.peek(world)?;
     Some((index < slot.branches.len()).then_some(index))
 }
 

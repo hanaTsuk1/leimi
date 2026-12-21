@@ -25,7 +25,7 @@ use syn::{
 /// `if` / `else if` / `else` entries are conditional child items. They must be
 /// standalone items, separated from sibling items with `--`. Each branch is a
 /// single scene item and is mounted or unmounted reactively. The condition
-/// accepts `bool`, `SignalHandle<bool>`, or a closure taking `&EffectContext`.
+/// accepts `bool`, `SignalHandle<bool>`, `ReadSignalHandle<bool>`, or a closure taking `&EffectContext`.
 #[proc_macro]
 pub fn view(input: TokenStream) -> TokenStream {
     match expand_view(input.into()) {
