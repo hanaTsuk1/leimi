@@ -1,4 +1,4 @@
-use std::{cell::RefCell, sync::Arc};
+use std::{cell::RefCell, hash::Hash, sync::Arc};
 
 use bevy_app::{App, Plugin};
 use bevy_ecs::{
@@ -15,6 +15,8 @@ use leimi_reactivity::{
     ApplyEffectSet, EffectContext, IntoSignal, ReactivitySchedule, ReadSignalHandle, SignalHandle,
     SignalValue, WorldReactivityExt,
 };
+
+use crate::list::{KeyedList, KeyedListDriver, ListCollection, ListSlotRuntime};
 
 type ReactiveSpawn = Box<dyn FnOnce(&mut World, Entity) + Send + 'static>;
 type ChildSpawn =
@@ -48,7 +50,7 @@ pub struct ViewBuilder {
     state: Vec<ReactiveSpawn>,
     effects: Vec<ReactiveSpawn>,
     children: Vec<Option<ChildSpawn>>,
-    conditionals: Vec<ConditionalDef>,
+    slots: Vec<SlotDef>,
 }
 
 impl ViewBuilder {
@@ -91,11 +93,17 @@ impl ViewBuilder {
         condition: ReadSignalHandle<usize>,
         branches: Vec<ViewDef>,
     ) -> usize {
-        let index = self.conditionals.len();
-        self.conditionals.push(ConditionalDef {
+        let index = self.slots.len();
+        self.slots.push(SlotDef::Conditional(ConditionalDef {
             condition,
             branches,
-        });
+        }));
+        index
+    }
+
+    fn add_list(&mut self, driver: Box<dyn ListSlotRuntime>) -> usize {
+        let index = self.slots.len();
+        self.slots.push(SlotDef::List(driver));
         index
     }
 
@@ -199,6 +207,20 @@ pub fn conditional(condition: ReadSignalHandle<usize>, branches: Vec<ViewDef>) -
     with_current_builder(|builder| builder.add_conditional(condition, branches))
 }
 
+/// Registers a keyed list slot for the currently running view recipe.
+#[doc(hidden)]
+pub fn keyed_list_slot<C, K, F>(list: KeyedList<C, K>, item_view: F) -> usize
+where
+    C: ListCollection + Send + Sync + 'static,
+    C::Item: Clone + PartialEq + Send + Sync + 'static,
+    K: Eq + Hash + Clone + Send + Sync + 'static,
+    F: Fn(ReadSignalHandle<C::Item>) -> ViewDef + Send + Sync + 'static,
+{
+    with_current_builder(|builder| {
+        builder.add_list(Box::new(KeyedListDriver::new(list, item_view)))
+    })
+}
+
 /// A view that can be spawned into a [`World`].
 ///
 /// Implement this trait when you want a function signature such as
@@ -281,7 +303,7 @@ impl ViewDef {
                 }
 
                 builder.materialize_effects(world, root);
-                if let Err(error) = setup_conditionals(world, root, &[root]) {
+                if let Err(error) = setup_slots(world, root, &[root]) {
                     world.entity_mut(root).despawn();
                     return Err(error);
                 }
@@ -310,7 +332,7 @@ impl ViewDef {
 
                 link_roots_to_owner(world, owner, &roots);
                 builder.materialize_effects(world, owner);
-                if let Err(error) = setup_conditionals(world, owner, &roots) {
+                if let Err(error) = setup_slots(world, owner, &roots) {
                     world.entity_mut(owner).despawn();
                     return Err(error);
                 }
@@ -332,7 +354,7 @@ impl ViewDef {
                 install_scope(world, owner, &mut builder);
                 world.entity_mut(owner).apply_scene(scene)?;
                 builder.materialize_effects(world, owner);
-                setup_conditionals(world, owner, &[owner])?;
+                setup_slots(world, owner, &[owner])?;
                 spawn_subviews(world, &[owner], &mut builder.children)?;
                 Ok(ViewInstance {
                     owner,
@@ -365,7 +387,7 @@ impl ViewDef {
                 }
 
                 builder.materialize_effects(world, owner);
-                setup_conditionals(world, owner, &roots)?;
+                setup_slots(world, owner, &roots)?;
                 spawn_subviews(world, &roots, &mut builder.children)?;
                 Ok(ViewInstance { owner, roots })
             }
@@ -483,6 +505,11 @@ struct ConditionalDef {
     branches: Vec<ViewDef>,
 }
 
+enum SlotDef {
+    Conditional(ConditionalDef),
+    List(Box<dyn ListSlotRuntime>),
+}
+
 /// Marks a scene entity that hosts a conditional child slot.
 ///
 /// Inserted by `view!` and consumed during view spawning.
@@ -490,44 +517,77 @@ struct ConditionalDef {
 #[doc(hidden)]
 pub struct SubViewCondition(pub usize);
 
-/// Runtime state for conditionally mounted children of a view.
+/// Marks a scene entity that hosts a keyed list slot.
 ///
-/// The component lives on the view's owner entity. Conditional child state
-/// lives here rather than on the child instance itself so that the slot can
-/// outlive any particular instance of the branch.
+/// Inserted by `view!` and consumed during view spawning.
+#[derive(Component, Default, Clone)]
+#[doc(hidden)]
+pub struct SubViewList(pub usize);
+
+/// Runtime state for dynamically mounted children of a view.
+///
+/// The component lives on the view's owner entity. Slot state lives here
+/// rather than on a child instance so that the slot can outlive any particular
+/// instance it mounts.
 #[derive(Component)]
 pub struct ViewScope {
-    slots: Vec<ConditionalSlot>,
+    slots: Vec<Option<ViewSlot>>,
 }
 
 impl ViewScope {
-    fn new(definitions: Vec<ConditionalDef>) -> Self {
-        Self {
-            slots: definitions
-                .into_iter()
-                .map(|definition| ConditionalSlot {
-                    condition: definition.condition,
-                    branches: definition.branches,
+    fn new(definitions: Vec<SlotDef>) -> Self {
+        let slots = definitions
+            .into_iter()
+            .map(|definition| {
+                let kind = match definition {
+                    SlotDef::Conditional(definition) => SlotKind::Conditional(ConditionalState {
+                        condition: definition.condition,
+                        branches: definition.branches,
+                        current: None,
+                        current_branch: None,
+                    }),
+                    SlotDef::List(driver) => SlotKind::List(driver),
+                };
+                Some(ViewSlot {
                     placement: SlotPlacement::default(),
                     initial: None,
-                    current: None,
-                    current_branch: None,
+                    kind,
                 })
-                .collect(),
-        }
+            })
+            .collect();
+        Self { slots }
     }
 }
 
-struct ConditionalSlot {
-    condition: ReadSignalHandle<usize>,
-    branches: Vec<ViewDef>,
+struct ViewSlot {
     placement: SlotPlacement,
     initial: Option<Entity>,
+    kind: SlotKind,
+}
+
+impl ViewSlot {
+    fn root_count(&self) -> usize {
+        let mounted = match &self.kind {
+            SlotKind::Conditional(state) => usize::from(state.current.is_some()),
+            SlotKind::List(driver) => driver.root_count(),
+        };
+        mounted + usize::from(self.initial.is_some())
+    }
+}
+
+enum SlotKind {
+    Conditional(ConditionalState),
+    List(Box<dyn ListSlotRuntime>),
+}
+
+struct ConditionalState {
+    condition: ReadSignalHandle<usize>,
+    branches: Vec<ViewDef>,
     current: Option<ViewInstance>,
     current_branch: Option<usize>,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct SlotPlacement {
     parent: Option<Entity>,
     static_before: usize,
@@ -535,14 +595,14 @@ struct SlotPlacement {
 }
 
 fn install_scope(world: &mut World, owner: Entity, builder: &mut ViewBuilder) {
-    if builder.conditionals.is_empty() {
+    if builder.slots.is_empty() {
         return;
     }
-    let definitions = std::mem::take(&mut builder.conditionals);
+    let definitions = std::mem::take(&mut builder.slots);
     world.entity_mut(owner).insert(ViewScope::new(definitions));
 }
 
-fn setup_conditionals(world: &mut World, owner: Entity, roots: &[Entity]) -> Result<(), BevyError> {
+fn setup_slots(world: &mut World, owner: Entity, roots: &[Entity]) -> Result<(), BevyError> {
     let Some(scope) = world.get::<ViewScope>(owner) else {
         return Ok(());
     };
@@ -553,7 +613,7 @@ fn setup_conditionals(world: &mut World, owner: Entity, roots: &[Entity]) -> Res
 
     let mut markers = Vec::new();
     for &root in roots {
-        collect_condition_markers(world, root, &mut markers);
+        collect_slot_markers(world, root, &mut markers);
     }
 
     let mut infos = Vec::with_capacity(markers.len());
@@ -589,17 +649,19 @@ fn setup_conditionals(world: &mut World, owner: Entity, roots: &[Entity]) -> Res
         for (order, info_index) in group.into_iter().enumerate() {
             let info = &infos[info_index];
             if info.slot >= slot_count {
-                return Err(format!("conditional slot {} is out of range", info.slot).into());
+                return Err(format!("view slot {} is out of range", info.slot).into());
             }
             if seen[info.slot] {
-                return Err("conditional slot has multiple markers".into());
+                return Err("view slot has multiple markers".into());
             }
             seen[info.slot] = true;
 
-            let slot = &mut world
+            let mut scope = world
                 .get_mut::<ViewScope>(owner)
-                .expect("view scope disappeared")
-                .slots[info.slot];
+                .expect("view scope disappeared");
+            let slot = scope.slots[info.slot]
+                .as_mut()
+                .expect("view slot disappeared");
             slot.placement = SlotPlacement {
                 parent: info.parent,
                 static_before: info.index.saturating_sub(order),
@@ -610,11 +672,12 @@ fn setup_conditionals(world: &mut World, owner: Entity, roots: &[Entity]) -> Res
     }
 
     if let Some(missing) = seen.iter().position(|seen| !seen) {
-        return Err(format!("conditional slot {missing} has no marker").into());
+        return Err(format!("view slot {missing} has no marker").into());
     }
 
     for info in &infos {
         let _ = world.entity_mut(info.entity).take::<SubViewCondition>();
+        let _ = world.entity_mut(info.entity).take::<SubViewList>();
     }
 
     Ok(())
@@ -627,12 +690,10 @@ struct MarkerInfo {
     index: usize,
 }
 
-fn collect_condition_markers(
-    world: &mut World,
-    entity: Entity,
-    markers: &mut Vec<(Entity, usize)>,
-) {
+fn collect_slot_markers(world: &mut World, entity: Entity, markers: &mut Vec<(Entity, usize)>) {
     if let Some(marker) = world.entity(entity).get::<SubViewCondition>() {
+        markers.push((entity, marker.0));
+    } else if let Some(marker) = world.entity(entity).get::<SubViewList>() {
         markers.push((entity, marker.0));
     }
     let children = world
@@ -641,11 +702,11 @@ fn collect_condition_markers(
         .map(|children| children.to_vec())
         .unwrap_or_default();
     for child in children {
-        collect_condition_markers(world, child, markers);
+        collect_slot_markers(world, child, markers);
     }
 }
 
-fn apply_view_conditionals(world: &mut World) -> Result<(), BevyError> {
+fn apply_view_slots(world: &mut World) -> Result<(), BevyError> {
     let owners = world
         .query_filtered::<Entity, With<ViewScope>>()
         .iter(world)
@@ -659,169 +720,137 @@ fn apply_view_conditionals(world: &mut World) -> Result<(), BevyError> {
             if world.get_entity(owner).is_err() {
                 break;
             }
-            reconcile_conditional_slot(world, owner, slot_index)?;
+            reconcile_slot(world, owner, slot_index)?;
         }
     }
 
     Ok(())
 }
 
-fn desired_branch(world: &World, owner: Entity, slot_index: usize) -> Option<Option<usize>> {
-    let scope = world.get::<ViewScope>(owner)?;
-    let slot = scope.slots.get(slot_index)?;
-    let index = *slot.condition.peek(world)?;
-    Some((index < slot.branches.len()).then_some(index))
+fn reconcile_slot(world: &mut World, owner: Entity, slot_index: usize) -> Result<(), BevyError> {
+    let (parent, start_index) = {
+        let Some(scope) = world.get::<ViewScope>(owner) else {
+            return Ok(());
+        };
+        let Some(slot) = scope.slots.get(slot_index).and_then(Option::as_ref) else {
+            return Ok(());
+        };
+        let placement = &slot.placement;
+        if let Some(parent) = placement.parent {
+            let mut start_index = placement.static_before;
+            for (other_index, other) in scope.slots.iter().enumerate() {
+                if other_index == slot_index {
+                    continue;
+                }
+                let Some(other) = other else {
+                    continue;
+                };
+                if other.placement.parent == Some(parent) && other.placement.order < placement.order
+                {
+                    start_index += other.root_count();
+                }
+            }
+            (Some(parent), start_index)
+        } else {
+            (None, 0)
+        }
+    };
+
+    let mut slot = world
+        .get_mut::<ViewScope>(owner)
+        .expect("view scope disappeared")
+        .slots[slot_index]
+        .take()
+        .expect("view slot disappeared");
+    let result = {
+        let ViewSlot { initial, kind, .. } = &mut slot;
+        match kind {
+            SlotKind::Conditional(state) => {
+                reconcile_conditional_slot(world, owner, state, initial, parent, start_index)
+            }
+            SlotKind::List(driver) => driver.reconcile(world, owner, parent, start_index, initial),
+        }
+    };
+    world
+        .get_mut::<ViewScope>(owner)
+        .expect("view scope disappeared")
+        .slots[slot_index] = Some(slot);
+    result
 }
 
-fn insertion_index(world: &World, owner: Entity, slot_index: usize) -> usize {
-    let Some(scope) = world.get::<ViewScope>(owner) else {
-        return 0;
-    };
-    let Some(slot) = scope.slots.get(slot_index) else {
-        return 0;
-    };
-    let Some(parent) = slot.placement.parent else {
-        return 0;
-    };
-
-    let mut index = slot.placement.static_before;
-    for (other_index, other) in scope.slots.iter().enumerate() {
-        if other_index == slot_index {
-            continue;
-        }
-        if other.placement.parent == Some(parent)
-            && other.placement.order < slot.placement.order
-            && other.current.is_some()
-        {
-            index += 1;
-        }
-    }
-    index
+fn desired_branch(world: &World, state: &ConditionalState) -> Option<Option<usize>> {
+    let index = *state.condition.peek(world)?;
+    Some((index < state.branches.len()).then_some(index))
 }
 
 fn reconcile_conditional_slot(
     world: &mut World,
     owner: Entity,
-    slot_index: usize,
+    state: &mut ConditionalState,
+    initial: &mut Option<Entity>,
+    parent: Option<Entity>,
+    start_index: usize,
 ) -> Result<(), BevyError> {
-    let Some(desired) = desired_branch(world, owner, slot_index) else {
+    let Some(desired) = desired_branch(world, state) else {
         return Ok(());
     };
 
-    let (current_branch, has_initial) = {
-        let scope = world
-            .get::<ViewScope>(owner)
-            .expect("view scope disappeared");
-        let slot = &scope.slots[slot_index];
-        (slot.current_branch, slot.initial.is_some())
-    };
-
-    if current_branch == desired && !has_initial {
+    if state.current_branch == desired && initial.is_none() {
         return Ok(());
     }
 
-    if current_branch != desired {
-        let previous = {
-            let mut scope = world
-                .get_mut::<ViewScope>(owner)
-                .expect("view scope disappeared");
-            let slot = &mut scope.slots[slot_index];
-            slot.current.take()
-        };
-        if let Some(instance) = previous {
-            world.entity_mut(instance.owner).despawn();
+    if state.current_branch != desired {
+        if let Some(previous) = state.current.take() {
+            world.entity_mut(previous.owner).despawn();
             // Despawn hooks and linked relationships queue their cleanup as commands.
             // Apply them before mounting a replacement so old reactive state and children
             // are gone and MemoOrder no longer contains the old memos.
             world.flush();
         }
-        let mut scope = world
-            .get_mut::<ViewScope>(owner)
-            .expect("view scope disappeared");
-        let slot = &mut scope.slots[slot_index];
-        slot.current = None;
-        slot.current_branch = None;
+        state.current = None;
+        state.current_branch = None;
     }
 
     let Some(branch_index) = desired else {
-        let initial = {
-            let mut scope = world
-                .get_mut::<ViewScope>(owner)
-                .expect("view scope disappeared");
-            scope.slots[slot_index].initial.take()
-        };
-        if let Some(entity) = initial {
+        if let Some(entity) = initial.take() {
             world.entity_mut(entity).despawn();
             world.flush();
         }
         return Ok(());
     };
 
-    let already_mounted = {
-        let scope = world
-            .get::<ViewScope>(owner)
-            .expect("view scope disappeared");
-        scope.slots[slot_index].current_branch == Some(branch_index)
-    };
-    if already_mounted {
+    if state.current_branch == Some(branch_index) {
         return Ok(());
     }
 
-    let initial = {
-        let mut scope = world
-            .get_mut::<ViewScope>(owner)
-            .expect("view scope disappeared");
-        scope.slots[slot_index].initial.take()
-    };
-
-    let root = if let Some(entity) = initial {
-        if world.get_entity(entity).is_err() {
-            return Err("conditional mount entity was despawned".into());
-        }
+    let root = if let Some(entity) = initial.take() {
         entity
     } else {
         let entity = world.spawn_empty().id();
-        let placement_parent = world
-            .get::<ViewScope>(owner)
-            .expect("view scope disappeared")
-            .slots[slot_index]
-            .placement
-            .parent;
-        if let Some(parent) = placement_parent {
+        if let Some(parent) = parent {
             if world.get_entity(parent).is_err() {
                 world.entity_mut(entity).despawn();
                 return Err("conditional parent was despawned".into());
             }
-            let index = insertion_index(world, owner, slot_index);
             let index = world
                 .get::<Children>(parent)
-                .map(|children| index.min(children.len()))
+                .map(|children| start_index.min(children.len()))
                 .unwrap_or(0);
             world.entity_mut(parent).insert_children(index, &[entity]);
         } else {
             // A parentless conditional item is a top-level scene-list root. `owner`
             // is the hidden owner of the whole list, so it cannot be the branch root;
             // give the new root the same ownership relation as the original roots.
-            world.entity_mut(entity).insert(ViewRootOf(owner));
+            link_root_to_owner(world, owner, entity);
         }
         entity
     };
 
-    let branch = world
-        .get::<ViewScope>(owner)
-        .expect("view scope disappeared")
-        .slots[slot_index]
-        .branches[branch_index]
-        .clone();
-
+    let branch = state.branches[branch_index].clone();
     match branch.spawn_into(world, root) {
         Ok(instance) => {
-            let mut scope = world
-                .get_mut::<ViewScope>(owner)
-                .expect("view scope disappeared");
-            let slot = &mut scope.slots[slot_index];
-            slot.current = Some(instance);
-            slot.current_branch = Some(branch_index);
+            state.current = Some(instance);
+            state.current_branch = Some(branch_index);
         }
         Err(error) => {
             if world.get_entity(root).is_ok() {
@@ -835,14 +864,15 @@ fn reconcile_conditional_slot(
     Ok(())
 }
 
+pub(crate) fn link_root_to_owner(world: &mut World, owner: Entity, root: Entity) {
+    world.entity_mut(root).insert(ViewRootOf(owner));
+}
+
 /// Runs runtime view lifecycle reconciliation.
 pub struct ViewPlugin;
 
 impl Plugin for ViewPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(
-            ReactivitySchedule,
-            apply_view_conditionals.after(ApplyEffectSet),
-        );
+        app.add_systems(ReactivitySchedule, apply_view_slots.after(ApplyEffectSet));
     }
 }

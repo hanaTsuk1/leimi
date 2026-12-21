@@ -9,6 +9,7 @@
 - `view!` 把响应式声明和 BSN 场景组合在一起
 - 用 `>child()` 在 view 中嵌套其他 view
 - 用 `if` / `else if` / `else` 条件渲染子项
+- 用 `for ... in ...keyed(...)` 渲染 keyed 列表
 
 ## 使用
 
@@ -95,6 +96,40 @@ fn panel(show: SignalHandle<bool>) -> impl View {
 ```
 
 条件可以是普通 `bool`、`SignalHandle<bool>`（包括 memo），或 `|ctx| -> bool` 闭包
+
+
+## 列表渲染
+
+```rust
+fn list(items: SignalHandle<Vec<Item>>) -> impl View {
+    view! {
+        bsn! {
+            #root
+            Children [
+                for item in items.keyed(|item| item.id) {
+                    >item_row(item)
+                }
+            ]
+        }
+    }
+}
+
+fn item_row(item: ReadSignalHandle<Item>) -> impl View {
+    view! {
+        effect(|mut ctx| {
+            let text = item.get(&ctx).text.clone();
+            ctx.set_component::<Label>(root.get_entity(), |label| {
+                label.0 = text;
+            });
+        });
+
+        bsn! {
+            #root
+            Label("")
+        }
+    }
+}
+```
 
 ## view! 和 bsn! 结合
 

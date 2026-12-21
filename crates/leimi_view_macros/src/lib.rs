@@ -26,6 +26,11 @@ use syn::{
 /// standalone items, separated from sibling items with `--`. Each branch is a
 /// single scene item and is mounted or unmounted reactively. The condition
 /// accepts `bool`, `SignalHandle<bool>`, `ReadSignalHandle<bool>`, or a closure taking `&EffectContext`.
+///
+/// `for item in source.keyed(key)` entries are keyed list child items. The
+/// source must be a `KeyedList` (normally from [`KeyedListExt::keyed`]). The
+/// body is a single scene item and receives the item as a
+/// `ReadSignalHandle<_>`.
 #[proc_macro]
 pub fn view(input: TokenStream) -> TokenStream {
     match expand_view(input.into()) {
@@ -148,8 +153,8 @@ fn expand_recipe(
     }
 
     let mut capture_locals = local_names.clone();
-    for spec in &extraction.conditionals {
-        add_ident_unique(&mut capture_locals, spec.marker.clone());
+    for slot in &extraction.slots {
+        add_ident_unique(&mut capture_locals, slot.marker().clone());
     }
     let mut component_captures = Vec::new();
     collect_scene_captures(&tokens, &capture_locals, &mut component_captures);
@@ -165,152 +170,223 @@ fn expand_recipe(
     }
 
     let mut conditional_code = TokenStream2::new();
-    for (spec_index, spec) in extraction.conditionals.iter().enumerate() {
-        let mut branch_declarations = TokenStream2::new();
-        let mut branch_idents = Vec::with_capacity(spec.arms.len());
-        let mut branch_outer_handles = handles_in_scope.clone();
-        for handle in outer_handles {
-            add_ident_unique(&mut branch_outer_handles, handle.clone());
-        }
+    for (spec_index, slot) in extraction.slots.iter().enumerate() {
+        match slot {
+            SlotSpec::Conditional(spec) => {
+                let mut branch_declarations = TokenStream2::new();
+                let mut branch_idents = Vec::with_capacity(spec.arms.len());
+                let mut branch_outer_handles = handles_in_scope.clone();
+                for handle in outer_handles {
+                    add_ident_unique(&mut branch_outer_handles, handle.clone());
+                }
 
-        for (arm_index, arm) in spec.arms.iter().enumerate() {
-            let branch_ident = Ident::new(
-                &format!("__leimi_branch_{spec_index}_{arm_index}"),
-                Span::call_site(),
-            );
-            let branch_macro = branch_macro(runtime, arm.body.clone())?;
-            let branch_output = expand_recipe(
-                runtime,
-                branch_macro,
-                Vec::new(),
-                false,
-                Vec::new(),
-                &branch_outer_handles,
-            )?;
-            for capture in &branch_output.captures {
-                if !contains_ident(&local_names, capture) {
-                    add_capture(&mut captures, capture.clone());
-                }
-            }
-            let capture_bindings = branch_output.captures.iter().map(|capture| {
-                quote! {
-                    let #capture = #capture.clone();
-                }
-            });
-            let branch_body = branch_output.body;
-            branch_declarations.extend(quote! {
-                let #branch_ident = {
-                    #(#capture_bindings)*
-                    #runtime::ViewDef::new(move || {
-                        #branch_body
-                    })
-                };
-            });
-            branch_idents.push(branch_ident);
-        }
-
-        let mut condition_locals = TokenStream2::new();
-        let mut condition_arms = Vec::new();
-        for (arm_index, arm) in spec.arms.iter().enumerate() {
-            let Some(condition_expr) = &arm.condition else {
-                continue;
-            };
-            let condition_ident = Ident::new(
-                &format!("__leimi_condition_{spec_index}_{arm_index}"),
-                Span::call_site(),
-            );
-            let outer_captures = collect_value_outer_captures(condition_expr, &local_names);
-            for capture in &outer_captures {
-                add_capture(&mut captures, capture.clone());
-            }
-
-            let (clone_names, constructor) = if let Expr::Path(path) = condition_expr
-                && let Some(ident) = simple_ident_path(path)
-            {
-                let is_local = contains_ident(&local_names, ident);
-                let is_handle = contains_ident(&handles_in_scope, ident);
-                let should_clone = is_handle
-                    || (!is_local && !is_uppercase_ident(ident) && !is_reserved_ident(ident));
-                let expression = if should_clone {
-                    quote! { (#condition_expr).clone() }
-                } else {
-                    quote! { #condition_expr }
-                };
-                (
-                    Vec::new(),
-                    quote! { #runtime::IntoCondition::into_condition(#expression) },
-                )
-            } else {
-                let mut clone_names = Vec::new();
-                for capture in &outer_captures {
-                    add_ident_unique(&mut clone_names, capture.clone());
-                }
-                let mut used_paths = Vec::new();
-                collect_path_idents(condition_expr, &mut used_paths);
-                for used in used_paths {
-                    if let Some(declared) = handles_in_scope.iter().find(|name| *name == &used) {
-                        add_ident_unique(&mut clone_names, declared.clone());
-                    }
-                }
-                let constructor = match condition_expr {
-                    Expr::Closure(closure) => {
-                        let mut closure = closure.clone();
-                        if closure.capture.is_none() {
-                            closure.capture = Some(Default::default());
+                for (arm_index, arm) in spec.arms.iter().enumerate() {
+                    let branch_ident = Ident::new(
+                        &format!("__leimi_branch_{spec_index}_{arm_index}"),
+                        Span::call_site(),
+                    );
+                    let branch_macro = branch_macro(runtime, arm.body.clone())?;
+                    let branch_output = expand_recipe(
+                        runtime,
+                        branch_macro,
+                        Vec::new(),
+                        false,
+                        Vec::new(),
+                        &branch_outer_handles,
+                    )?;
+                    for capture in &branch_output.captures {
+                        if !contains_ident(&local_names, capture) {
+                            add_capture(&mut captures, capture.clone());
                         }
-                        quote! { #runtime::Condition::new(#closure) }
                     }
-                    _ => quote! { #runtime::IntoCondition::into_condition(#condition_expr) },
-                };
-                (clone_names, constructor)
-            };
-
-            let clone_bindings = clone_names.iter().map(|name| {
-                quote! {
-                    let #name = #name.clone();
+                    let capture_bindings = branch_output.captures.iter().map(|capture| {
+                        quote! {
+                            let #capture = #capture.clone();
+                        }
+                    });
+                    let branch_body = branch_output.body;
+                    branch_declarations.extend(quote! {
+                        let #branch_ident = {
+                            #(#capture_bindings)*
+                            #runtime::ViewDef::new(move || {
+                                #branch_body
+                            })
+                        };
+                    });
+                    branch_idents.push(branch_ident);
                 }
-            });
-            condition_locals.extend(quote! {
-                let #condition_ident = {
-                    #(#clone_bindings)*
-                    #constructor
-                };
-            });
-            condition_arms.push((arm_index, condition_ident));
-        }
 
-        let fallback = spec
-            .arms
-            .last()
-            .filter(|arm| arm.condition.is_none())
-            .map(|_| spec.arms.len() - 1)
-            .unwrap_or(spec.arms.len());
-        let mut condition_expression = quote! { #fallback };
-        for (arm_index, condition_ident) in condition_arms.into_iter().rev() {
-            condition_expression = quote! {
-                if #condition_ident.evaluate(&ctx) {
-                    #arm_index
-                } else {
-                    #condition_expression
+                let mut condition_locals = TokenStream2::new();
+                let mut condition_arms = Vec::new();
+                for (arm_index, arm) in spec.arms.iter().enumerate() {
+                    let Some(condition_expr) = &arm.condition else {
+                        continue;
+                    };
+                    let condition_ident = Ident::new(
+                        &format!("__leimi_condition_{spec_index}_{arm_index}"),
+                        Span::call_site(),
+                    );
+                    let outer_captures = collect_value_outer_captures(condition_expr, &local_names);
+                    for capture in &outer_captures {
+                        add_capture(&mut captures, capture.clone());
+                    }
+
+                    let (clone_names, constructor) = if let Expr::Path(path) = condition_expr
+                        && let Some(ident) = simple_ident_path(path)
+                    {
+                        let is_local = contains_ident(&local_names, ident);
+                        let is_handle = contains_ident(&handles_in_scope, ident);
+                        let should_clone = is_handle
+                            || (!is_local
+                                && !is_uppercase_ident(ident)
+                                && !is_reserved_ident(ident));
+                        let expression = if should_clone {
+                            quote! { (#condition_expr).clone() }
+                        } else {
+                            quote! { #condition_expr }
+                        };
+                        (
+                            Vec::new(),
+                            quote! { #runtime::IntoCondition::into_condition(#expression) },
+                        )
+                    } else {
+                        let mut clone_names = Vec::new();
+                        for capture in &outer_captures {
+                            add_ident_unique(&mut clone_names, capture.clone());
+                        }
+                        let mut used_paths = Vec::new();
+                        collect_path_idents(condition_expr, &mut used_paths);
+                        for used in used_paths {
+                            if let Some(declared) =
+                                handles_in_scope.iter().find(|name| *name == &used)
+                            {
+                                add_ident_unique(&mut clone_names, declared.clone());
+                            }
+                        }
+                        let constructor = match condition_expr {
+                            Expr::Closure(closure) => {
+                                let mut closure = closure.clone();
+                                if closure.capture.is_none() {
+                                    closure.capture = Some(Default::default());
+                                }
+                                quote! { #runtime::Condition::new(#closure) }
+                            }
+                            _ => {
+                                quote! { #runtime::IntoCondition::into_condition(#condition_expr) }
+                            }
+                        };
+                        (clone_names, constructor)
+                    };
+
+                    let clone_bindings = clone_names.iter().map(|name| {
+                        quote! {
+                            let #name = #name.clone();
+                        }
+                    });
+                    condition_locals.extend(quote! {
+                        let #condition_ident = {
+                            #(#clone_bindings)*
+                            #constructor
+                        };
+                    });
+                    condition_arms.push((arm_index, condition_ident));
                 }
-            };
+
+                let fallback = spec
+                    .arms
+                    .last()
+                    .filter(|arm| arm.condition.is_none())
+                    .map(|_| spec.arms.len() - 1)
+                    .unwrap_or(spec.arms.len());
+                let mut condition_expression = quote! { #fallback };
+                for (arm_index, condition_ident) in condition_arms.into_iter().rev() {
+                    condition_expression = quote! {
+                        if #condition_ident.evaluate(&ctx) {
+                            #arm_index
+                        } else {
+                            #condition_expression
+                        }
+                    };
+                }
+                let condition_handle = Ident::new(
+                    &format!("__leimi_condition_handle_{spec_index}"),
+                    Span::call_site(),
+                );
+                let marker = &spec.marker;
+                conditional_code.extend(quote! {
+                    #condition_locals
+                    let #condition_handle = #runtime::memo(move |ctx| {
+                        #condition_expression
+                    });
+                    #branch_declarations
+                    let #marker = #runtime::conditional(
+                        #condition_handle,
+                        vec![#(#branch_idents),*],
+                    );
+                });
+            }
+            SlotSpec::List(spec) => {
+                let mut item_outer_handles = handles_in_scope.clone();
+                for handle in outer_handles {
+                    add_ident_unique(&mut item_outer_handles, handle.clone());
+                }
+                let item_macro = branch_macro(runtime, spec.body.clone())?;
+                let item_output = expand_recipe(
+                    runtime,
+                    item_macro,
+                    Vec::new(),
+                    false,
+                    Vec::new(),
+                    &item_outer_handles,
+                )?;
+                let item_ident = &spec.item;
+                let source_captures = collect_outer_captures(&spec.source, &local_names);
+                for capture in &source_captures {
+                    if !contains_ident(&local_names, capture) {
+                        add_capture(&mut captures, capture.clone());
+                    }
+                }
+                let factory_captures = item_output
+                    .captures
+                    .iter()
+                    .filter(|capture| *capture != item_ident)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                for capture in &factory_captures {
+                    if !contains_ident(&local_names, capture) {
+                        add_capture(&mut captures, capture.clone());
+                    }
+                }
+                let parent_clone_bindings = factory_captures.iter().map(|capture| {
+                    quote! {
+                        let #capture = #capture.clone();
+                    }
+                });
+                let item_clone_bindings = factory_captures.iter().map(|capture| {
+                    quote! {
+                        let #capture = #capture.clone();
+                    }
+                });
+                let item_body = item_output.body;
+                let source = &spec.source;
+                let marker = &spec.marker;
+                conditional_code.extend(quote! {
+                    let #marker = #runtime::keyed_list_slot(
+                        #source,
+                        {
+                            #(#parent_clone_bindings)*
+                            move |#item_ident| {
+                                let _ = &#item_ident;
+                                #(#item_clone_bindings)*
+                                #runtime::ViewDef::new(move || {
+                                    #item_body
+                                })
+                            }
+                        },
+                    );
+                });
+            }
         }
-        let condition_handle = Ident::new(
-            &format!("__leimi_condition_handle_{spec_index}"),
-            Span::call_site(),
-        );
-        let marker = &spec.marker;
-        conditional_code.extend(quote! {
-            #condition_locals
-            let #condition_handle = #runtime::memo(move |ctx| {
-                #condition_expression
-            });
-            #branch_declarations
-            let #marker = #runtime::conditional(
-                #condition_handle,
-                vec![#(#branch_idents),*],
-            );
-        });
     }
 
     let mut child_statements = TokenStream2::new();
@@ -894,8 +970,22 @@ fn rewrite_bsn_tokens(
 
 #[derive(Default)]
 struct Extraction {
-    conditionals: Vec<ConditionalSpec>,
+    slots: Vec<SlotSpec>,
     next_marker: usize,
+}
+
+enum SlotSpec {
+    Conditional(ConditionalSpec),
+    List(Box<ListSpec>),
+}
+
+impl SlotSpec {
+    fn marker(&self) -> &Ident {
+        match self {
+            SlotSpec::Conditional(spec) => &spec.marker,
+            SlotSpec::List(spec) => &spec.marker,
+        }
+    }
 }
 
 struct ConditionalSpec {
@@ -905,6 +995,13 @@ struct ConditionalSpec {
 
 struct ConditionalArm {
     condition: Option<Expr>,
+    body: TokenStream2,
+}
+
+struct ListSpec {
+    marker: Ident,
+    item: Ident,
+    source: Expr,
     body: TokenStream2,
 }
 
@@ -960,7 +1057,7 @@ fn process_scene_list_item(
     }
 
     let first = item.clone().into_iter().next();
-    if let Some(TokenTree::Ident(ident)) = first
+    if let Some(TokenTree::Ident(ref ident)) = first
         && ident == "if"
     {
         if !allow_conditionals {
@@ -975,11 +1072,37 @@ fn process_scene_list_item(
             Span::call_site(),
         );
         extraction.next_marker += 1;
-        extraction.conditionals.push(ConditionalSpec {
-            marker: marker.clone(),
-            arms,
-        });
+        extraction
+            .slots
+            .push(SlotSpec::Conditional(ConditionalSpec {
+                marker: marker.clone(),
+                arms,
+            }));
         return Ok(quote! { #runtime::SubViewCondition(#marker) });
+    }
+
+    if let Some(TokenTree::Ident(ref ident)) = first
+        && ident == "for"
+    {
+        if !allow_conditionals {
+            return Err(syn::Error::new(
+                ident.span(),
+                "keyed list items are only supported inside `Children` lists or `bsn_list!`",
+            ));
+        }
+        let (item, source, body) = parse_list(item)?;
+        let marker = Ident::new(
+            &format!("__leimi_list_marker_{}", extraction.next_marker),
+            Span::call_site(),
+        );
+        extraction.next_marker += 1;
+        extraction.slots.push(SlotSpec::List(Box::new(ListSpec {
+            marker: marker.clone(),
+            item,
+            source,
+            body,
+        })));
+        return Ok(quote! { #runtime::SubViewList(#marker) });
     }
 
     extract_scene(runtime, item, extraction)
@@ -1000,6 +1123,12 @@ fn extract_scene(
                     return Err(syn::Error::new(
                         ident.span(),
                         "`if` must be its own view item; separate sibling items with `--`",
+                    ));
+                }
+                if ident == "for" {
+                    return Err(syn::Error::new(
+                        ident.span(),
+                        "`for` must be its own view item; separate sibling items with `--`",
                     ));
                 }
                 last_ident = Some(ident.to_string());
@@ -1109,6 +1238,77 @@ fn parse_conditional(item: TokenStream2) -> syn::Result<Vec<ConditionalArm>> {
     }
 
     Ok(arms)
+}
+
+fn parse_list(item: TokenStream2) -> syn::Result<(Ident, Expr, TokenStream2)> {
+    let mut tokens = item.into_iter();
+    let Some(TokenTree::Ident(for_ident)) = tokens.next() else {
+        return Err(syn::Error::new(
+            Span::call_site(),
+            "expected a keyed list item",
+        ));
+    };
+    debug_assert_eq!(for_ident, "for");
+
+    let Some(TokenTree::Ident(item_ident)) = tokens.next() else {
+        return Err(syn::Error::new(
+            for_ident.span(),
+            "the `for` item binding must be a single identifier",
+        ));
+    };
+    let Some(TokenTree::Ident(in_ident)) = tokens.next() else {
+        return Err(syn::Error::new(
+            for_ident.span(),
+            "expected `in` after the `for` item binding",
+        ));
+    };
+    if in_ident != "in" {
+        return Err(syn::Error::new(
+            in_ident.span(),
+            "expected `in` after the `for` item binding",
+        ));
+    }
+
+    let rest = tokens.collect::<Vec<_>>();
+    let Some((body_index, body_group)) =
+        rest.iter().enumerate().rev().find_map(|(index, token)| {
+            if let TokenTree::Group(group) = token
+                && group.delimiter() == Delimiter::Brace
+            {
+                Some((index, group))
+            } else {
+                None
+            }
+        })
+    else {
+        return Err(syn::Error::new(
+            for_ident.span(),
+            "expected a `{ ... }` body after the list source",
+        ));
+    };
+    if body_index + 1 != rest.len() {
+        return Err(syn::Error::new(
+            for_ident.span(),
+            "unexpected tokens after the `for` body",
+        ));
+    }
+
+    let source_tokens = rest[..body_index].iter().cloned().collect::<TokenStream2>();
+    if source_tokens.is_empty() {
+        return Err(syn::Error::new(
+            for_ident.span(),
+            "expected a keyed list source expression",
+        ));
+    }
+    let source = syn::parse2::<Expr>(source_tokens)?;
+    let body = body_group.stream();
+    if has_top_level_list_separator(&body) {
+        return Err(syn::Error::new(
+            for_ident.span(),
+            "the `for` body must be exactly one view item",
+        ));
+    }
+    Ok((item_ident, source, body))
 }
 
 fn has_top_level_list_separator(tokens: &TokenStream2) -> bool {

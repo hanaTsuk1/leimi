@@ -3,7 +3,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use bevy_ecs::{entity::Entity, world::World};
+use bevy_ecs::{change_detection::ComponentTicks, entity::Entity, world::World};
 
 use crate::{EffectContext, Signal};
 
@@ -217,6 +217,17 @@ impl<T: 'static> ReadSignalHandle<T> {
     pub fn peek<'a>(&self, world: &'a World) -> Option<&'a T> {
         let entity = self.entity.try_get_entity()?;
         world.get::<Signal>(entity)?.try_get::<T>()
+    }
+
+    /// Reads the current value together with the component's change ticks.
+    ///
+    /// This is intended for runtime reconcilers that want to skip work when the
+    /// underlying signal has not changed. It does not expose the entity.
+    pub fn peek_with_change<'a>(&self, world: &'a World) -> Option<(&'a T, ComponentTicks)> {
+        let entity = self.entity.try_get_entity()?;
+        let ticks = world.entity(entity).get_change_ticks::<Signal>()?;
+        let value = world.get::<Signal>(entity)?.try_get::<T>()?;
+        Some((value, ticks))
     }
 }
 
