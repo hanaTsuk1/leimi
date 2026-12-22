@@ -577,7 +577,7 @@ mod tests {
 
         world
             .entity_mut(flag)
-            .modify_component(|singal: &mut Signal| *singal.get_mut() = false);
+            .modify_component(|signal: &mut Signal| *signal.get_mut() = false);
         app.update();
         let world = app.world_mut();
         let effect_dependency = world.entity(memo).get::<EffectDependency>().unwrap();

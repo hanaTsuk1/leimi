@@ -2,13 +2,13 @@ use bevy::{
     DefaultPlugins,
     app::{App, Startup},
     camera::Camera2d,
-    ecs::{hierarchy::Children, observer::On, system::Query},
+    ecs::{hierarchy::Children, observer::On},
     picking::events::PointerClick,
     scene::{bsn, bsn_list, on},
     ui::{FlexDirection, Node, UiRect, px, widget::Text},
     ui_widgets::Button,
 };
-use leimi::{LeimiPlugin, Signal, SpawnViewSystem, View, bind, signal, view};
+use leimi::{LeimiPlugin, SignalQuery, SpawnViewSystem, View, bind, signal, view};
 
 fn main() {
     App::new()
@@ -47,9 +47,10 @@ fn counter() -> impl View {
                     padding: UiRect::axes(px(20.), px(10.)),
                 }
                 Text("+1")
-                on(|_: On<PointerClick>, mut signals: Query<&mut Signal>| {
-                    let mut signal = signals.get_mut(count.get_entity()).unwrap();
-                    *signal.get_mut::<u32>() += 1;
+                on(|_: On<PointerClick>, mut signals: SignalQuery| {
+                    signals.set(&count, |value| {
+                        *value += 1;
+                    });
                 })
             ]
         }

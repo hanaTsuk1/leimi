@@ -45,9 +45,10 @@ fn counter() -> impl View {
                     padding: UiRect::axes(px(20.), px(10.)),
                 }
                 Text("+1")
-                on(|_: On<PointerClick>, mut signals: Query<&mut Signal>| {
-                    let mut signal = signals.get_mut(count.get_entity()).unwrap();
-                    *signal.get_mut::<u32>() += 1;
+                on(|_: On<PointerClick>, mut signals: SignalQuery| {
+                    signals.set(&count, |value| {
+                        *value += 1;
+                    });
                 })
             ]
         }
@@ -62,6 +63,7 @@ fn main() {
 }
 ```
 
+`SignalQuery` 用于读写 signal，`ReadSignalQuery` 只读。Bevy 可以据此安排系统访问：只读系统不会声明 signal 的可写访问
 
 ## 属性绑定
 

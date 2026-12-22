@@ -1,17 +1,11 @@
 use bevy_app::{App, TaskPoolPlugin};
 use bevy_asset::AssetPlugin;
 use bevy_ecs::{
-    component::Component,
-    entity::Entity,
-    event::EntityEvent,
-    hierarchy::Children,
-    observer::On,
-    query::Without,
-    system::{Query, RunSystemOnce},
-    world::World,
+    component::Component, entity::Entity, event::EntityEvent, hierarchy::Children, observer::On,
+    query::Without, system::RunSystemOnce, world::World,
 };
 use bevy_scene::{ScenePlugin, bsn, bsn_list, on};
-use leimi_reactivity::{Effect, Memo, ReactivityPlugin, Signal};
+use leimi_reactivity::{Effect, Memo, ReactivityPlugin, Signal, SignalQuery};
 use leimi_view::{BindNode, View, ViewInstance, ViewPlugin, bind, memo, signal, view};
 
 #[derive(Component, Default, Clone, Debug, PartialEq)]
@@ -47,9 +41,10 @@ fn counter_view() -> impl View {
                 --
                 #other
                 Label("other")
-                on(|_: On<Bump>, mut signals: Query<&mut Signal>| {
-                    let mut signal = signals.get_mut(count.get_entity()).unwrap();
-                    *signal.get_mut::<u32>() += 1;
+                on(|_: On<Bump>, mut signals: SignalQuery| {
+                    signals.set(&count, |value| {
+                        *value += 1;
+                    });
                 })
             ]
         }

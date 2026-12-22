@@ -3,7 +3,12 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use bevy_ecs::{change_detection::ComponentTicks, entity::Entity, world::World};
+use bevy_ecs::{
+    change_detection::ComponentTicks,
+    entity::Entity,
+    system::{Query, SystemParam},
+    world::World,
+};
 
 use crate::{EffectContext, Signal};
 
@@ -110,11 +115,13 @@ impl<T> SignalHandle<T> {
         self.entity.bind(entity);
     }
 
+    /// Returns the entity bound to this signal handle.
     #[track_caller]
     pub fn get_entity(&self) -> Entity {
         self.entity.get_entity()
     }
 
+    /// Returns the bound entity, if this handle has been bound.
     pub fn try_get_entity(&self) -> Option<Entity> {
         self.entity.try_get_entity()
     }
@@ -203,6 +210,17 @@ impl<T> ReadSignalHandle<T> {
     pub fn bind(&self, entity: Entity) {
         self.entity.bind(entity);
     }
+
+    /// Returns the entity bound to this signal handle.
+    #[track_caller]
+    pub fn get_entity(&self) -> Entity {
+        self.entity.get_entity()
+    }
+
+    /// Returns the bound entity, if this handle has been bound.
+    pub fn try_get_entity(&self) -> Option<Entity> {
+        self.entity.try_get_entity()
+    }
 }
 
 impl<T: 'static> ReadSignalHandle<T> {
@@ -210,21 +228,21 @@ impl<T: 'static> ReadSignalHandle<T> {
     /// running effect or memo.
     #[track_caller]
     pub fn get<'ctx>(&self, ctx: &'ctx EffectContext) -> &'ctx T {
-        ctx.get(self.entity.get_entity())
+        ctx.get(self.get_entity())
     }
 
     /// Reads the current value outside of a reactive context.
     pub fn peek<'a>(&self, world: &'a World) -> Option<&'a T> {
-        let entity = self.entity.try_get_entity()?;
+        let entity = self.try_get_entity()?;
         world.get::<Signal>(entity)?.try_get::<T>()
     }
 
     /// Reads the current value together with the component's change ticks.
     ///
     /// This is intended for runtime reconcilers that want to skip work when the
-    /// underlying signal has not changed. It does not expose the entity.
+    /// underlying signal has not changed.
     pub fn peek_with_change<'a>(&self, world: &'a World) -> Option<(&'a T, ComponentTicks)> {
-        let entity = self.entity.try_get_entity()?;
+        let entity = self.try_get_entity()?;
         let ticks = world.entity(entity).get_change_ticks::<Signal>()?;
         let value = world.get::<Signal>(entity)?.try_get::<T>()?;
         Some((value, ticks))
@@ -234,5 +252,98 @@ impl<T: 'static> ReadSignalHandle<T> {
 impl<T: 'static> ReactiveValue<T> for ReadSignalHandle<T> {
     fn get<'ctx>(&self, ctx: &'ctx EffectContext) -> &'ctx T {
         ReadSignalHandle::get(self, ctx)
+    }
+}
+
+/// Provides the entity associated with a signal handle.
+///
+/// This trait lets query parameters accept both writable and read-only
+/// handles.
+pub trait HandleEntity<T> {
+    /// Returns the bound signal entity.
+    #[track_caller]
+    fn get_entity(&self) -> Entity;
+
+    /// Returns the bound signal entity, if the handle has been bound.
+    fn try_get_entity(&self) -> Option<Entity>;
+}
+
+impl<T> HandleEntity<T> for SignalHandle<T> {
+    #[track_caller]
+    fn get_entity(&self) -> Entity {
+        self.entity.get_entity()
+    }
+
+    fn try_get_entity(&self) -> Option<Entity> {
+        self.entity.try_get_entity()
+    }
+}
+
+impl<T> HandleEntity<T> for ReadSignalHandle<T> {
+    #[track_caller]
+    fn get_entity(&self) -> Entity {
+        self.entity.get_entity()
+    }
+
+    fn try_get_entity(&self) -> Option<Entity> {
+        self.entity.try_get_entity()
+    }
+}
+
+impl<T, H: HandleEntity<T> + ?Sized> HandleEntity<T> for &H {
+    #[track_caller]
+    fn get_entity(&self) -> Entity {
+        HandleEntity::get_entity(*self)
+    }
+
+    fn try_get_entity(&self) -> Option<Entity> {
+        HandleEntity::try_get_entity(*self)
+    }
+}
+
+/// A system parameter for reading and writing signal values.
+#[derive(SystemParam)]
+pub struct SignalQuery<'w, 's> {
+    query: Query<'w, 's, &'static mut Signal>,
+}
+
+/// A read-only system parameter for reading signal values.
+#[derive(SystemParam)]
+pub struct ReadSignalQuery<'w, 's> {
+    query: Query<'w, 's, &'static Signal>,
+}
+
+impl<'w, 's> SignalQuery<'w, 's> {
+    /// Mutates the value associated with `handle`.
+    #[track_caller]
+    pub fn set<T: 'static>(&mut self, handle: &SignalHandle<T>, cb: impl FnOnce(&mut T)) {
+        let mut signal = self
+            .query
+            .get_mut(handle.get_entity())
+            .expect("signal handle must point to a live signal entity");
+        let value = signal.get_mut::<T>();
+        cb(value);
+    }
+
+    /// Reads the value associated with `handle` without registering a reactive dependency.
+    #[track_caller]
+    pub fn get<T: 'static>(&self, handle: &impl HandleEntity<T>) -> &T {
+        let signal = self
+            .query
+            .get(handle.get_entity())
+            .expect("signal handle must point to a live signal entity");
+        signal.get::<T>()
+    }
+}
+
+impl<'w, 's> ReadSignalQuery<'w, 's> {
+    /// Reads the value associated with `handle` without registering a reactive dependency.
+    #[track_caller]
+    pub fn get<T: 'static>(&self, handle: &impl HandleEntity<T>) -> &T {
+        let signal = self
+            .query
+            .get(handle.get_entity())
+            .expect("signal handle must point to a live signal entity");
+        signal.get::<T>()
     }
 }
