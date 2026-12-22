@@ -296,21 +296,11 @@ impl ViewDef {
                 // The root exists first so signals/memos can be owned by it.
                 builder.materialize_state(world, root);
                 install_scope(world, root, &mut builder);
-
-                if let Err(error) = world.entity_mut(root).apply_scene(scene) {
-                    world.entity_mut(root).despawn();
-                    return Err(error.into());
-                }
-
+                world.entity_mut(root).apply_scene(scene)?;
                 builder.materialize_effects(world, root);
-                if let Err(error) = setup_slots(world, root, &[root]) {
-                    world.entity_mut(root).despawn();
-                    return Err(error);
-                }
-                if let Err(error) = spawn_subviews(world, &[root], &mut builder.children) {
-                    world.entity_mut(root).despawn();
-                    return Err(error);
-                }
+                setup_slots(world, root, &[root])?;
+                spawn_subviews(world, &[root], &mut builder.children)?;
+
                 Ok(ViewInstance {
                     owner: root,
                     roots: vec![root],
@@ -322,24 +312,12 @@ impl ViewDef {
                 builder.materialize_state(world, owner);
                 install_scope(world, owner, &mut builder);
 
-                let roots = match world.spawn_scene_list(scene_list) {
-                    Ok(roots) => roots,
-                    Err(error) => {
-                        world.entity_mut(owner).despawn();
-                        return Err(error.into());
-                    }
-                };
-
+                let roots = world.spawn_scene_list(scene_list)?;
                 link_roots_to_owner(world, owner, &roots);
                 builder.materialize_effects(world, owner);
-                if let Err(error) = setup_slots(world, owner, &roots) {
-                    world.entity_mut(owner).despawn();
-                    return Err(error);
-                }
-                if let Err(error) = spawn_subviews(world, &roots, &mut builder.children) {
-                    world.entity_mut(owner).despawn();
-                    return Err(error);
-                }
+                setup_slots(world, owner, &roots)?;
+                spawn_subviews(world, &roots, &mut builder.children)?;
+
                 Ok(ViewInstance { owner, roots })
             }
         }
@@ -829,7 +807,6 @@ fn reconcile_conditional_slot(
         let entity = world.spawn_empty().id();
         if let Some(parent) = parent {
             if world.get_entity(parent).is_err() {
-                world.entity_mut(entity).despawn();
                 return Err("conditional parent was despawned".into());
             }
             let index = world
@@ -847,19 +824,9 @@ fn reconcile_conditional_slot(
     };
 
     let branch = state.branches[branch_index].clone();
-    match branch.spawn_into(world, root) {
-        Ok(instance) => {
-            state.current = Some(instance);
-            state.current_branch = Some(branch_index);
-        }
-        Err(error) => {
-            if world.get_entity(root).is_ok() {
-                world.entity_mut(root).despawn();
-                world.flush();
-            }
-            return Err(error);
-        }
-    }
+    let instance = branch.spawn_into(world, root)?;
+    state.current = Some(instance);
+    state.current_branch = Some(branch_index);
 
     Ok(())
 }

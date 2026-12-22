@@ -240,23 +240,7 @@ where
                 world.entity_mut(root).insert(item.into_signal());
                 let handle = ReadSignalHandle::from_entity(root);
                 let view = (self.item_view)(handle);
-                let instance = match view.spawn_into(world, root) {
-                    Ok(instance) => instance,
-                    Err(error) => {
-                        if world.get_entity(root).is_ok() {
-                            world.entity_mut(root).despawn();
-                        }
-                        for entry in new_entries.drain(..) {
-                            world.entity_mut(entry.instance.owner()).despawn();
-                        }
-                        for entry in std::mem::take(&mut old_entries).into_iter().flatten() {
-                            world.entity_mut(entry.instance.owner()).despawn();
-                        }
-                        world.flush();
-                        self.entries = Vec::new();
-                        return Err(error);
-                    }
-                };
+                let instance = view.spawn_into(world, root)?;
                 new_entries.push(Entry { key, instance });
             }
         }
@@ -271,11 +255,6 @@ where
 
         if let Some(parent) = parent {
             if world.get_entity(parent).is_err() {
-                for entry in new_entries.drain(..) {
-                    world.entity_mut(entry.instance.owner()).despawn();
-                }
-                world.flush();
-                self.entries = Vec::new();
                 return Err("list parent was despawned".into());
             }
             for (index, entry) in new_entries.iter().enumerate() {
