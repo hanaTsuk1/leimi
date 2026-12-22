@@ -25,7 +25,7 @@ impl<S> Binding<S> {
 /// use leimi::bind;
 ///
 /// view! {
-///     let title = signal("Hello".to_string());
+///     let title = signal("Hello");
 ///     bsn! {
 ///         #text
 ///         Text(bind(title))

@@ -12,7 +12,7 @@ use bevy_ecs::{
 };
 use bevy_scene::{ScenePlugin, bsn, bsn_list, on};
 use leimi_reactivity::{Effect, Memo, ReactivityPlugin, Signal};
-use leimi_view::{BindNode, View, ViewInstance, ViewPlugin, effect, memo, signal, view};
+use leimi_view::{BindNode, View, ViewInstance, ViewPlugin, bind, memo, signal, view};
 
 #[derive(Component, Default, Clone, Debug, PartialEq)]
 struct Label(String);
@@ -39,18 +39,11 @@ fn counter_view() -> impl View {
         let count = signal(0u32);
         let doubled = memo(|ctx| *count.get(&ctx) * 2);
 
-        effect(|mut ctx| {
-            let value = *doubled.get(&ctx);
-            ctx.set_component::<Label>(text.get_entity(), |label| {
-                label.0 = format!("{value}");
-            });
-        });
-
         bsn! {
             #root
             Children [
                 #text
-                Label("init")
+                Label(bind(doubled))
                 --
                 #other
                 Label("other")
@@ -67,16 +60,9 @@ fn list_view() -> impl View {
     view! {
         let count = signal(0u32);
 
-        effect(|mut ctx| {
-            let value = *count.get(&ctx);
-            ctx.set_component::<Label>(first.get_entity(), |label| {
-                label.0 = format!("{value}");
-            });
-        });
-
         bsn_list! {
             #first
-            Label("first")
+            Label(bind(count))
             --
             #second
             Label("second")

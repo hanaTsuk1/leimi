@@ -547,7 +547,7 @@ fn wrap_first_closure(
     let Some(first) = args.first_mut() else {
         return Ok(Vec::new());
     };
-    let outer_captures = collect_outer_captures(first, local_names);
+    let outer_captures = collect_value_outer_captures(first, local_names);
     let Expr::Closure(closure) = first else {
         return Ok(outer_captures);
     };

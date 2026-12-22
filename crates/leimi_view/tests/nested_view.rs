@@ -10,7 +10,7 @@ use bevy_ecs::{
 };
 use bevy_scene::{ScenePlugin, bsn, bsn_list};
 use leimi_reactivity::{Effect, Memo, ReactivityPlugin, Signal, SignalHandle};
-use leimi_view::{View, ViewInstance, ViewPlugin, effect, memo, signal, view};
+use leimi_view::{View, ViewInstance, ViewPlugin, bind, effect, memo, signal, view};
 
 #[derive(Component, Default, Clone, Debug, PartialEq)]
 struct Label(String);
@@ -30,18 +30,11 @@ fn setup_app() -> App {
 fn child_view(parent_count: SignalHandle<u32>) -> impl View {
     view! {
         let doubled = memo(|ctx| *parent_count.get(&ctx) * 2);
-
-        effect(|mut ctx| {
-            let current = *parent_count.get(&ctx);
-            let doubled_value = *doubled.get(&ctx);
-            ctx.set_component::<Label>(root.get_entity(), |label| {
-                label.0 = format!("{current}:{doubled_value}");
-            });
-        });
+        let text = memo(|ctx| format!("{}:{}", parent_count.get(&ctx), doubled.get(&ctx)));
 
         bsn! {
             #root
-            Label("init")
+            Label(bind(text))
         }
     }
 }
@@ -49,17 +42,11 @@ fn child_view(parent_count: SignalHandle<u32>) -> impl View {
 fn parent_view() -> impl View {
     view! {
         let count = signal(0u32);
-
-        effect(|mut ctx| {
-            let value = *count.get(&ctx);
-            ctx.set_component::<Label>(root.get_entity(), |label| {
-                label.0 = format!("parent{value}");
-            });
-        });
+        let text = memo(|ctx| format!("parent{}", count.get(&ctx)));
 
         bsn! {
             #root
-            Label("parent")
+            Label(bind(text))
             Children [
                 #slot
                 Label("slot")
@@ -106,16 +93,11 @@ fn list_parent() -> impl View {
 
 fn grandchild_view(parent_count: SignalHandle<u32>) -> impl View {
     view! {
-        effect(|mut ctx| {
-            let value = *parent_count.get(&ctx);
-            ctx.set_component::<Label>(root.get_entity(), |label| {
-                label.0 = format!("grand{value}");
-            });
-        });
+        let text = memo(|ctx| format!("grand{}", parent_count.get(&ctx)));
 
         bsn! {
             #root
-            Label("grand-init")
+            Label(bind(text))
         }
     }
 }
@@ -167,7 +149,7 @@ fn child_view_receives_parent_signal() {
         let world = app.world_mut();
         let instance: ViewInstance = world.run_system_once(parent_view().spawn()).unwrap();
         let root = instance.root().unwrap();
-        assert_eq!(count_entities(world), (1, 1, 2));
+        assert_eq!(count_entities(world), (1, 3, 2));
         root
     };
 
@@ -247,7 +229,7 @@ fn child_views_can_nest_recursively() {
         let root = instance.root().unwrap();
         let slot = world.entity(root).get::<Children>().unwrap()[0];
         let inner = world.entity(slot).get::<Children>().unwrap()[0];
-        assert_eq!(count_entities(world), (1, 0, 1));
+        assert_eq!(count_entities(world), (1, 1, 1));
         (root, inner)
     };
 

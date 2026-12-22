@@ -15,7 +15,7 @@ use leimi_reactivity::{
     Effect, Memo, ReactivityPlugin, ReadSignalHandle, Signal, SignalHandle, WorldReactivityExt,
 };
 use leimi_view::{
-    KeyedListExt, ListCollection, View, ViewInstance, ViewPlugin, effect, memo, signal, view,
+    KeyedListExt, ListCollection, View, ViewInstance, ViewPlugin, bind, memo, signal, view,
 };
 
 #[derive(Component, Default, Clone, Debug, PartialEq)]
@@ -54,18 +54,15 @@ fn setup_app() -> App {
 fn row_view(row: ReadSignalHandle<Row>) -> impl View {
     view! {
         let local = signal(0u32);
-
-        effect(|mut ctx| {
-            let text = row.get(&ctx).text.clone();
-            let local = *local.get(&ctx);
-            ctx.set_component::<Label>(root.get_entity(), |label| {
-                label.0 = format!("{text}:{local}");
-            });
+        let text = memo(|ctx| {
+            let current = row.get(&ctx);
+            let local_value = *local.get(&ctx);
+            format!("{}:{local_value}", current.text)
         });
 
         bsn! {
             #root
-            Label("init")
+            Label(bind(text))
         }
     }
 }
@@ -434,17 +431,15 @@ fn list_and_conditional_slots_share_placement() {
 
 fn row_view_with_counter(row: ReadSignalHandle<Row>, counter: SignalHandle<u32>) -> impl View {
     view! {
-        effect(|mut ctx| {
-            let text = row.get(&ctx).text.clone();
+        let text = memo(|ctx| {
+            let current = row.get(&ctx);
             let value = *counter.get(&ctx);
-            ctx.set_component::<Label>(root.get_entity(), |label| {
-                label.0 = format!("{text}:{value}");
-            });
+            format!("{}:{value}", current.text)
         });
 
         bsn! {
             #root
-            Label("init")
+            Label(bind(text))
         }
     }
 }

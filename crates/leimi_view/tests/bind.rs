@@ -12,7 +12,7 @@ use bevy_ecs::{
 use bevy_image::Image;
 use bevy_scene::{ScenePlugin, bsn};
 use leimi_reactivity::{Effect, Memo, ReactivityPlugin, Signal, SignalHandle, WorldReactivityExt};
-use leimi_view::{View, ViewInstance, ViewPlugin, bind, signal, view};
+use leimi_view::{View, ViewInstance, ViewPlugin, bind, memo, signal, view};
 
 #[derive(Component, Default, Clone, Debug, PartialEq)]
 struct Label {
@@ -44,7 +44,7 @@ fn settle(app: &mut App) {
 
 fn bound_view() -> impl View {
     view! {
-        let title = signal("hello".to_string());
+        let title = signal("hello");
         let count = signal(3u32);
 
         bsn! {
@@ -112,13 +112,13 @@ fn binds_named_and_unnamed_component_fields() {
 
     {
         let world = app.world_mut();
-        let text_signal = signal_entity::<String>(world);
+        let text_signal = signal_entity::<&'static str>(world);
         let count_signal = signal_entity::<u32>(world);
         *world
             .entity_mut(text_signal)
             .get_mut::<Signal>()
             .unwrap()
-            .get_mut::<String>() = "world".to_string();
+            .get_mut::<&'static str>() = "world";
         *world
             .entity_mut(count_signal)
             .get_mut::<Signal>()
@@ -207,7 +207,7 @@ fn binding_loads_assets_from_string_signals() {
 
 fn cleanup_view() -> impl View {
     view! {
-        let title = signal("cleanup".to_string());
+        let title = signal("cleanup");
 
         bsn! {
             #root
@@ -296,7 +296,7 @@ struct Card {
 
 fn multi_field_view() -> impl View {
     view! {
-        let title = signal("Title".to_string());
+        let title = signal("Title");
         let count = signal(2u32);
 
         bsn! {
@@ -346,7 +346,7 @@ fn one_effect_updates_all_bound_fields_of_a_component() {
 fn conditional_binding_view() -> impl View {
     view! {
         let show = signal(true);
-        let title = signal("branch".to_string());
+        let title = signal("branch");
 
         bsn! {
             #root
@@ -400,7 +400,7 @@ fn conditional_branch_can_bind_fields() {
 
 fn qualified_bind_view() -> impl View {
     view! {
-        let title = signal("qualified".to_string());
+        let title = signal("qualified");
 
         bsn! {
             #label
@@ -428,6 +428,51 @@ fn binding_accepts_qualified_bind_paths() {
     );
 }
 
+fn memo_bound_view() -> impl View {
+    view! {
+        let count = signal(2u32);
+        let doubled = memo(|ctx| *count.get(&ctx) * 2);
+
+        bsn! {
+            #label
+            Label {
+                text: bind(doubled),
+            }
+        }
+    }
+}
+
+#[test]
+fn binding_accepts_memo_handles() {
+    let mut app = setup_app();
+    let root = {
+        let world = app.world_mut();
+        let instance: ViewInstance = world.run_system_once(memo_bound_view().spawn()).unwrap();
+        instance.root().unwrap()
+    };
+
+    settle(&mut app);
+    assert_eq!(
+        app.world_mut().entity(root).get::<Label>().unwrap().text,
+        "4"
+    );
+
+    let count = {
+        let world = app.world_mut();
+        signal_entity::<u32>(world)
+    };
+    *app.world_mut()
+        .entity_mut(count)
+        .get_mut::<Signal>()
+        .unwrap()
+        .get_mut::<u32>() = 5;
+    settle(&mut app);
+    assert_eq!(
+        app.world_mut().entity(root).get::<Label>().unwrap().text,
+        "10"
+    );
+}
+
 #[cfg(feature = "ui")]
 mod bevy_builtins {
     use super::setup_app;
@@ -449,7 +494,7 @@ mod bevy_builtins {
 
     fn builtin_view() -> impl View {
         view! {
-            let title = signal("builtin".to_string());
+            let title = signal("builtin");
             let size = signal(24.0f32);
             let width = signal(120.0f32);
             let font_path = signal("fonts/test.ttf".to_string());
@@ -470,7 +515,7 @@ mod bevy_builtins {
 
     fn image_view() -> impl View {
         view! {
-            let path = signal("ui/card.png".to_string());
+            let path = signal("ui/card.png");
 
             bsn! {
                 #image

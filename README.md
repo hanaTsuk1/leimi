@@ -68,8 +68,8 @@ fn main() {
 ```rust
 fn card() -> impl View {
     view! {
-        let title = signal("Hello".to_string());
-        let image_path = signal("ui/card.png".to_string());
+        let title = signal("Hello");
+        let image_path = signal("ui/card.png");
 
         bsn! {
             #text
@@ -133,16 +133,11 @@ fn list(items: SignalHandle<Vec<Item>>) -> impl View {
 
 fn item_row(item: ReadSignalHandle<Item>) -> impl View {
     view! {
-        effect(|mut ctx| {
-            let text = item.get(&ctx).text.clone();
-            ctx.set_component::<Label>(root.get_entity(), |label| {
-                label.0 = text;
-            });
-        });
+        let text = memo(|ctx| item.get(&ctx).text.clone());
 
         bsn! {
             #root
-            Label("")
+            Label(bind(text))
         }
     }
 }
