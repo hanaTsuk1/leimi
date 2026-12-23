@@ -1,0 +1,8 @@
+[package]
+name = "leimi_compose"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bevy_ecs = "0.20.1"
+leimi_reactivity = { path = "../leimi_reactivity" }

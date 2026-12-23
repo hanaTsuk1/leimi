@@ -11,14 +11,11 @@ use bevy_ecs::{
     world::World,
 };
 use bevy_scene::{EntityWorldMutSceneExt, Scene, SceneList, WorldSceneExt};
-use leimi_reactivity::{
-    ApplyEffectSet, EffectContext, IntoSignal, ReactivitySchedule, ReadSignalHandle, SignalHandle,
-    SignalValue, WorldReactivityExt,
-};
+use leimi_compose::ComposeBuilder;
+use leimi_reactivity::{ApplyEffectSet, ReactivitySchedule, ReadSignalHandle};
 
 use crate::list::{KeyedList, KeyedListDriver, ListCollection, ListSlotRuntime};
 
-type ReactiveSpawn = Box<dyn FnOnce(&mut World, Entity) + Send + 'static>;
 type ChildSpawn =
     Box<dyn FnOnce(&mut World, Entity) -> Result<ViewInstance, BevyError> + Send + 'static>;
 type ViewRecipe = dyn Fn() -> ViewTarget + Send + Sync;
@@ -40,54 +37,20 @@ struct ViewRoots(Vec<Entity>);
 #[derive(Component, Default, Clone)]
 pub struct SubViewIndex(pub usize);
 
-/// Collects reactive declarations while a [`ViewDef`] recipe runs.
+/// Collects view declarations while a [`ViewDef`] recipe runs.
 ///
-/// Signals and memos are materialized before the scene is applied, while
-/// effects are materialized after it. Nothing is spawned until the view is
-/// actually spawned, so every spawn gets its own independent state.
+/// Reactive declarations live in [`ComposeBuilder`]; view structure
+/// declarations (children and slots) are recorded here as well. Nothing is
+/// spawned until the view is actually spawned, so every spawn gets its own
+/// independent state.
 #[derive(Default)]
 pub struct ViewBuilder {
-    state: Vec<ReactiveSpawn>,
-    effects: Vec<ReactiveSpawn>,
+    compose: ComposeBuilder,
     children: Vec<Option<ChildSpawn>>,
     slots: Vec<SlotDef>,
 }
 
 impl ViewBuilder {
-    pub fn signal<T: SignalValue>(&mut self, value: T) -> SignalHandle<T> {
-        let handle = SignalHandle::new();
-        let bound = handle.clone();
-        self.state.push(Box::new(move |world, owner| {
-            let entity = world.spawn_signal(value, owner).id();
-            bound.bind(entity);
-        }));
-        handle
-    }
-
-    pub fn memo<T: SignalValue, F>(&mut self, mut function: F) -> ReadSignalHandle<T>
-    where
-        F: FnMut(EffectContext) -> T + Send + Sync + 'static,
-    {
-        let handle = ReadSignalHandle::new();
-        let bound = handle.clone();
-        self.state.push(Box::new(move |world, owner| {
-            let entity = world
-                .spawn_memo(move |ctx| function(ctx).into_signal(), owner)
-                .id();
-            bound.bind(entity);
-        }));
-        handle
-    }
-
-    pub fn effect<F>(&mut self, function: F)
-    where
-        F: FnMut(EffectContext) + Send + Sync + 'static,
-    {
-        self.effects.push(Box::new(move |world, owner| {
-            world.spawn_effect(function, owner);
-        }));
-    }
-
     fn add_conditional(
         &mut self,
         condition: ReadSignalHandle<usize>,
@@ -113,18 +76,6 @@ impl ViewBuilder {
             view.spawn_into(world, entity)
         })));
         index
-    }
-
-    fn materialize_state(&mut self, world: &mut World, owner: Entity) {
-        for declaration in self.state.drain(..) {
-            declaration(world, owner);
-        }
-    }
-
-    fn materialize_effects(&mut self, world: &mut World, owner: Entity) {
-        for declaration in self.effects.drain(..) {
-            declaration(world, owner);
-        }
     }
 }
 
@@ -163,33 +114,6 @@ fn with_current_builder<R>(function: impl FnOnce(&mut ViewBuilder) -> R) -> R {
             .expect("view builder is not active; call this inside a view recipe");
         function(builder)
     })
-}
-
-/// Declares a signal and returns its handle.
-///
-/// Must be called while a [`ViewDef`] recipe is running.
-pub fn signal<T: SignalValue>(value: T) -> SignalHandle<T> {
-    with_current_builder(|builder| builder.signal(value))
-}
-
-/// Declares a memo and returns its read-only handle.
-///
-/// Must be called while a [`ViewDef`] recipe is running.
-pub fn memo<T: SignalValue, F>(function: F) -> ReadSignalHandle<T>
-where
-    F: FnMut(EffectContext) -> T + Send + Sync + 'static,
-{
-    with_current_builder(|builder| builder.memo(function))
-}
-
-/// Declares an effect.
-///
-/// Must be called while a [`ViewDef`] recipe is running.
-pub fn effect<F>(function: F)
-where
-    F: FnMut(EffectContext) + Send + Sync + 'static,
-{
-    with_current_builder(|builder| builder.effect(function));
 }
 
 /// Collects a child view for the currently running parent recipe and returns
@@ -278,11 +202,13 @@ impl ViewDef {
     }
 
     fn build_recipe(&self) -> (ViewTarget, ViewBuilder) {
+        let _compose_guard = leimi_compose::enter();
         let _guard = enter_view_builder(ViewBuilder::default());
         let target = (self.build)();
-        let builder = CURRENT_VIEW_BUILDER
+        let mut builder = CURRENT_VIEW_BUILDER
             .with(|slot| slot.borrow_mut().take())
             .expect("view builder disappeared during recipe");
+        builder.compose = leimi_compose::take();
         (target, builder)
     }
 
@@ -294,10 +220,10 @@ impl ViewDef {
                 let root = world.spawn_empty().id();
 
                 // The root exists first so signals/memos can be owned by it.
-                builder.materialize_state(world, root);
+                builder.compose.materialize_state(world, root);
                 install_scope(world, root, &mut builder);
                 world.entity_mut(root).apply_scene(scene)?;
-                builder.materialize_effects(world, root);
+                builder.compose.materialize_effects(world, root);
                 setup_slots(world, root, &[root])?;
                 spawn_subviews(world, &[root], &mut builder.children)?;
 
@@ -309,12 +235,12 @@ impl ViewDef {
             ViewTarget::SceneList(scene_list) => {
                 // A scene list has no single root, so use a hidden owner.
                 let owner = world.spawn_empty().id();
-                builder.materialize_state(world, owner);
+                builder.compose.materialize_state(world, owner);
                 install_scope(world, owner, &mut builder);
 
                 let roots = world.spawn_scene_list(scene_list)?;
                 link_roots_to_owner(world, owner, &roots);
-                builder.materialize_effects(world, owner);
+                builder.compose.materialize_effects(world, owner);
                 setup_slots(world, owner, &roots)?;
                 spawn_subviews(world, &roots, &mut builder.children)?;
 
@@ -328,10 +254,10 @@ impl ViewDef {
 
         match target {
             ViewTarget::Scene(scene) => {
-                builder.materialize_state(world, owner);
+                builder.compose.materialize_state(world, owner);
                 install_scope(world, owner, &mut builder);
                 world.entity_mut(owner).apply_scene(scene)?;
-                builder.materialize_effects(world, owner);
+                builder.compose.materialize_effects(world, owner);
                 setup_slots(world, owner, &[owner])?;
                 spawn_subviews(world, &[owner], &mut builder.children)?;
                 Ok(ViewInstance {
@@ -340,7 +266,7 @@ impl ViewDef {
                 })
             }
             ViewTarget::SceneList(scene_list) => {
-                builder.materialize_state(world, owner);
+                builder.compose.materialize_state(world, owner);
                 install_scope(world, owner, &mut builder);
                 let roots = world.spawn_scene_list(scene_list)?;
                 link_roots_to_owner(world, owner, &roots);
@@ -364,7 +290,7 @@ impl ViewDef {
                         .insert_children(insert_index, &roots);
                 }
 
-                builder.materialize_effects(world, owner);
+                builder.compose.materialize_effects(world, owner);
                 setup_slots(world, owner, &roots)?;
                 spawn_subviews(world, &roots, &mut builder.children)?;
                 Ok(ViewInstance { owner, roots })

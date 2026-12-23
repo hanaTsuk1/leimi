@@ -11,6 +11,7 @@ bevy_math = { version = "0.20.1", optional = true }
 bevy_scene = "0.20.1"
 bevy_text = { version = "0.20.1", optional = true }
 bevy_ui = { version = "0.20.1", optional = true }
+leimi_compose = { path = "../leimi_compose" }
 leimi_reactivity = { path = "../leimi_reactivity" }
 leimi_view_macros = { path = "../leimi_view_macros" }
 
