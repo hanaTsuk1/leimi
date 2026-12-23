@@ -5,17 +5,23 @@
 //! takes it back after the recipe finishes. Declarations are not spawned until
 //! the owner materializes them, so every spawned view gets independent state.
 
-use std::{cell::RefCell, collections::HashSet, marker::PhantomData};
+use std::{
+    cell::RefCell,
+    collections::HashSet,
+    marker::PhantomData,
+    sync::{Arc, Mutex},
+};
 
 use bevy_app::{App, Plugin};
 use bevy_ecs::{
     component::Component,
     entity::{Entities, Entity},
+    lifecycle::HookContext,
     observer::{IntoEntityObserver, IntoObserver},
     resource::Resource,
     schedule::{InternedScheduleLabel, IntoScheduleConfigs, ScheduleLabel, SystemSet},
     system::{Commands, In, IntoSystem, SystemId, SystemParam},
-    world::World,
+    world::{DeferredWorld, World},
 };
 use leimi_reactivity::{
     EffectContext, EntityHandle, IntoSignal, ReadSignalHandle, SignalHandle, SignalValue,
@@ -23,6 +29,41 @@ use leimi_reactivity::{
 };
 
 type Declaration = Box<dyn FnOnce(&mut World, Entity) + Send + 'static>;
+type Cleanup = Box<dyn FnOnce(&mut World) + Send + 'static>;
+
+/// Runs cleanup callbacks when the view owner is despawned.
+#[derive(Component)]
+#[component(on_despawn = run_scope_cleanup)]
+struct ScopeCleanup {
+    callbacks: Arc<Mutex<Vec<Cleanup>>>,
+}
+
+fn run_scope_cleanup(mut world: DeferredWorld, context: HookContext) {
+    let Some(callbacks) = world
+        .get::<ScopeCleanup>(context.entity)
+        .map(|cleanup| cleanup.callbacks.clone())
+    else {
+        return;
+    };
+
+    world.commands().queue(move |world: &mut World| {
+        let callbacks = std::mem::take(&mut *callbacks.lock().unwrap());
+        for callback in callbacks.into_iter().rev() {
+            callback(world);
+        }
+    });
+}
+
+fn add_scope_cleanup(world: &mut World, owner: Entity, cleanup: Cleanup) {
+    if let Some(scope) = world.get::<ScopeCleanup>(owner) {
+        scope.callbacks.lock().unwrap().push(cleanup);
+        return;
+    }
+
+    world.entity_mut(owner).insert(ScopeCleanup {
+        callbacks: Arc::new(Mutex::new(vec![cleanup])),
+    });
+}
 
 /// A typed handle to a view-owned operation handler system.
 pub struct Operation<T> {
@@ -202,6 +243,8 @@ pub struct ComposeBuilder {
     systems: Vec<Declaration>,
     operations: Vec<Declaration>,
     observers: Vec<Declaration>,
+    mounts: Vec<Declaration>,
+    cleanups: Vec<Declaration>,
 }
 
 impl ComposeBuilder {
@@ -278,6 +321,28 @@ impl ComposeBuilder {
         handle
     }
 
+    /// Declares a callback that runs once the view tree has been mounted.
+    ///
+    /// The callback receives the world and the view owner entity, so it can
+    /// access resources and insert components. For example, use
+    /// `world.resource_scope::<MyResource, _>(...)` to register a handle.
+    pub fn on_mount<F>(&mut self, function: F)
+    where
+        F: FnOnce(&mut World, Entity) + Send + 'static,
+    {
+        self.mounts.push(Box::new(function));
+    }
+
+    /// Declares a callback that runs when the view owner is despawned.
+    ///
+    /// Cleanup callbacks run in reverse declaration order.
+    pub fn on_cleanup<F>(&mut self, function: F)
+    where
+        F: FnOnce(&mut World, Entity) + Send + 'static,
+    {
+        self.cleanups.push(Box::new(function));
+    }
+
     /// Declares a global observer owned by the view.
     pub fn observer<M, S>(&mut self, observer: S)
     where
@@ -322,13 +387,20 @@ impl ComposeBuilder {
         }
     }
 
-    /// Spawns the declared systems and observers after the scene and its
-    /// child views have been mounted.
+    /// Spawns the declared systems, operations, observers, mount hooks, and
+    /// cleanup hooks after the scene and its child views have been mounted.
     pub fn materialize_behaviors(&mut self, world: &mut World, owner: Entity) {
         for declaration in self.systems.drain(..) {
             declaration(world, owner);
         }
         for declaration in self.operations.drain(..) {
+            declaration(world, owner);
+        }
+        for declaration in self.cleanups.drain(..) {
+            let cleanup: Cleanup = Box::new(move |world| declaration(world, owner));
+            add_scope_cleanup(world, owner, cleanup);
+        }
+        for declaration in self.mounts.drain(..) {
             declaration(world, owner);
         }
         for declaration in self.observers.drain(..) {
@@ -438,6 +510,27 @@ where
     S: IntoSystem<In<T>, (), M> + Send + 'static,
 {
     with_current_builder(|builder| builder.operation(handler))
+}
+
+/// Declares a callback that runs once the view tree has been mounted.
+///
+/// The callback receives the world and the view owner entity.
+/// Must be called while a declaration context is active.
+pub fn on_mount<F>(function: F)
+where
+    F: FnOnce(&mut World, Entity) + Send + 'static,
+{
+    with_current_builder(|builder| builder.on_mount(function));
+}
+
+/// Declares a callback that runs when the view owner is despawned.
+///
+/// Must be called while a declaration context is active.
+pub fn on_cleanup<F>(function: F)
+where
+    F: FnOnce(&mut World, Entity) + Send + 'static,
+{
+    with_current_builder(|builder| builder.on_cleanup(function));
 }
 
 /// Declares a global observer owned by the current view.
