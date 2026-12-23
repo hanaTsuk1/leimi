@@ -14,7 +14,7 @@ use bevy_scene::{ScenePlugin, bsn};
 use leimi_reactivity::{EntityHandle, ReactivityPlugin};
 use leimi_view::{
     ComposePlugin, View, ViewInstance, ViewPlugin, add_scoped_system_driver, observer, observer_on,
-    system, view,
+    on_cleanup, on_mount, system, view,
 };
 
 #[derive(Component, Default, Clone)]
@@ -42,6 +42,12 @@ struct SampleMessage(u32);
 
 #[derive(Resource, Default)]
 struct MessageTotal(u32);
+
+#[derive(Resource, Default)]
+struct Lifecycle {
+    mounted: u32,
+    cleaned: u32,
+}
 
 fn setup_app() -> App {
     let mut app = App::new();
@@ -82,6 +88,22 @@ fn observer_view() -> impl View {
     }
 }
 
+fn lifecycle_view() -> impl View {
+    view! {
+        on_mount(|world, _owner| {
+            world.resource_mut::<Lifecycle>().mounted += 1;
+        });
+        on_cleanup(|world, _owner| {
+            world.resource_mut::<Lifecycle>().cleaned += 1;
+        });
+
+        bsn! {
+            #root
+            Marker
+        }
+    }
+}
+
 fn message_system_view() -> impl View {
     view! {
         system(
@@ -113,6 +135,26 @@ fn targeted_observer_view(target: EntityHandle) -> impl View {
             Marker
         }
     }
+}
+
+#[test]
+fn mount_and_cleanup_hooks_run_with_world_access() {
+    let mut app = setup_app();
+    app.init_resource::<Lifecycle>();
+
+    let owner = {
+        let world = app.world_mut();
+        let instance: ViewInstance = world.run_system_once(lifecycle_view().spawn()).unwrap();
+        instance.owner()
+    };
+
+    assert_eq!(app.world().resource::<Lifecycle>().mounted, 1);
+    assert_eq!(app.world().resource::<Lifecycle>().cleaned, 0);
+
+    app.world_mut().entity_mut(owner).despawn();
+    app.world_mut().flush();
+
+    assert_eq!(app.world().resource::<Lifecycle>().cleaned, 1);
 }
 
 #[test]

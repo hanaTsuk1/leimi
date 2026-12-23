@@ -14,7 +14,7 @@ pub use bevy_scene::bsn;
 
 pub use leimi_compose::{
     ComposePlugin, Operation, Operations, ScopedSystemSet, add_scoped_system_driver, effect, memo,
-    observer, observer_on, operation, signal, system,
+    observer, observer_on, on_cleanup, on_mount, operation, signal, system,
 };
 
 pub use leimi_view_macros::view;

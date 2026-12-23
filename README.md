@@ -11,6 +11,7 @@
 - 用 `if` / `else if` / `else` 条件渲染子项
 - 用 `for ... in ...keyed(...)` 渲染 keyed 列表
 - 用 `bind(signal)` 直接绑定组件属性
+- `leimi_use` 提供组合式工具
 
 ## 使用
 
@@ -144,6 +145,23 @@ fn item_row(item: ReadSignalHandle<Item>) -> impl View {
     }
 }
 ```
+
+## 组合式工具
+
+```rust
+fn window_panel() -> impl View {
+    view! {
+        let window = use_window_size();
+
+        bsn! {
+            #root
+            Text(bind(window.size))
+        }
+    }
+}
+```
+
+完整示例见 `examples/use_window_size.rs`。
 
 ## view! 和 bsn! 结合
 
