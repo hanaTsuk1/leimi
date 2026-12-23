@@ -226,6 +226,7 @@ impl ViewDef {
                 builder.compose.materialize_effects(world, root);
                 setup_slots(world, root, &[root])?;
                 spawn_subviews(world, &[root], &mut builder.children)?;
+                builder.compose.materialize_behaviors(world, root);
 
                 Ok(ViewInstance {
                     owner: root,
@@ -243,6 +244,7 @@ impl ViewDef {
                 builder.compose.materialize_effects(world, owner);
                 setup_slots(world, owner, &roots)?;
                 spawn_subviews(world, &roots, &mut builder.children)?;
+                builder.compose.materialize_behaviors(world, owner);
 
                 Ok(ViewInstance { owner, roots })
             }
@@ -260,6 +262,7 @@ impl ViewDef {
                 builder.compose.materialize_effects(world, owner);
                 setup_slots(world, owner, &[owner])?;
                 spawn_subviews(world, &[owner], &mut builder.children)?;
+                builder.compose.materialize_behaviors(world, owner);
                 Ok(ViewInstance {
                     owner,
                     roots: vec![owner],
@@ -293,6 +296,7 @@ impl ViewDef {
                 builder.compose.materialize_effects(world, owner);
                 setup_slots(world, owner, &roots)?;
                 spawn_subviews(world, &roots, &mut builder.children)?;
+                builder.compose.materialize_behaviors(world, owner);
                 Ok(ViewInstance { owner, roots })
             }
         }

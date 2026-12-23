@@ -7,6 +7,13 @@ edition = "2024"
 resolver = "3"
 members = ["crates/*"]
 
+[features]
+schedule-first = ["leimi_view/schedule-first"]
+schedule-pre-update = ["leimi_view/schedule-pre-update"]
+schedule-update = ["leimi_view/schedule-update"]
+schedule-post-update = ["leimi_view/schedule-post-update"]
+schedule-last = ["leimi_view/schedule-last"]
+
 [dependencies]
 bevy_app = "0.20.1"
 leimi_reactivity = { path = "crates/leimi_reactivity"}

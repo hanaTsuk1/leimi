@@ -12,7 +12,10 @@ pub use view::*;
 
 pub use bevy_scene::bsn;
 
-pub use leimi_compose::{effect, memo, signal};
+pub use leimi_compose::{
+    ComposePlugin, ScopedSystemSet, add_scoped_system_driver, effect, memo, observer, observer_on,
+    signal, system,
+};
 
 pub use leimi_view_macros::view;
 

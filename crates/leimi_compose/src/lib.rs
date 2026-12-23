@@ -5,24 +5,139 @@
 //! takes it back after the recipe finishes. Declarations are not spawned until
 //! the owner materializes them, so every spawned view gets independent state.
 
-use std::cell::RefCell;
+use std::{cell::RefCell, collections::HashSet};
 
-use bevy_ecs::{entity::Entity, world::World};
+use bevy_app::{App, Plugin};
+use bevy_ecs::{
+    component::Component,
+    entity::Entity,
+    observer::{IntoEntityObserver, IntoObserver},
+    resource::Resource,
+    schedule::{InternedScheduleLabel, IntoScheduleConfigs, ScheduleLabel, SystemSet},
+    system::{IntoSystem, SystemId},
+    world::World,
+};
 use leimi_reactivity::{
-    EffectContext, IntoSignal, ReadSignalHandle, SignalHandle, SignalValue, WorldReactivityExt,
+    EffectContext, EntityHandle, IntoSignal, ReadSignalHandle, SignalHandle, SignalValue,
+    WorldReactivityExt,
 };
 
 type Declaration = Box<dyn FnOnce(&mut World, Entity) + Send + 'static>;
 
+/// Ties entities created for a declaration to the view owner that created
+/// them. Despawning the owner despawns these entities too.
+#[derive(Component)]
+#[relationship(relationship_target = ScopeMembers)]
+struct ScopeMemberOf(Entity);
+
+#[derive(Component, Default)]
+#[relationship_target(relationship = ScopeMemberOf, linked_spawn)]
+struct ScopeMembers(Vec<Entity>);
+
+/// Marks a registered system that should run from a scoped system driver.
+#[derive(Component)]
+struct ScopedSystem {
+    schedule: InternedScheduleLabel,
+}
+
+/// Records the schedules that have a scoped system driver installed.
+#[derive(Resource, Default)]
+struct ScopedSystemDrivers(HashSet<InternedScheduleLabel>);
+
+/// System set containing a schedule's scoped system driver.
+///
+/// Configure ordering relative to this set to control where scoped systems run
+/// within their schedule.
+#[derive(SystemSet, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ScopedSystemSet;
+
+/// Installs a driver that runs scoped systems declared for `schedule`.
+///
+/// Standard schedules are installed by [`ComposePlugin`] when their matching
+/// `schedule-*` feature is enabled. Call this function for a custom schedule.
+pub fn add_scoped_system_driver<L: ScheduleLabel>(app: &mut App, schedule: L) {
+    let label = schedule.intern();
+    app.init_resource::<ScopedSystemDrivers>();
+    if !app
+        .world_mut()
+        .resource_mut::<ScopedSystemDrivers>()
+        .0
+        .insert(label)
+    {
+        return;
+    }
+
+    app.add_systems(
+        schedule,
+        (move |world: &mut World| run_scoped_systems(world, label)).in_set(ScopedSystemSet),
+    );
+}
+
+fn run_scoped_systems(world: &mut World, schedule: InternedScheduleLabel) {
+    let entities: Vec<Entity> = {
+        let mut query = world.query::<(Entity, &ScopedSystem)>();
+        query
+            .iter(world)
+            .filter(|(_, system)| system.schedule == schedule)
+            .map(|(entity, _)| entity)
+            .collect()
+    };
+
+    for entity in entities {
+        if world.get_entity(entity).is_err() {
+            continue;
+        }
+        world
+            .run_system_with(SystemId::<(), ()>::from_entity(entity), ())
+            .unwrap_or_else(|error| panic!("failed to run scoped system: {error:?}"));
+    }
+}
+
+fn assert_scoped_system_driver(world: &World, schedule: InternedScheduleLabel) {
+    let installed = world
+        .get_resource::<ScopedSystemDrivers>()
+        .is_some_and(|drivers| drivers.0.contains(&schedule));
+    assert!(
+        installed,
+        "no scoped system driver is installed for schedule {schedule:?}; enable the matching \
+         `schedule-*` feature or call `add_scoped_system_driver`"
+    );
+}
+
+/// A plugin that installs the standard scoped system schedule drivers enabled
+/// by this crate's features.
+pub struct ComposePlugin;
+
+impl Plugin for ComposePlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<ScopedSystemDrivers>();
+
+        #[cfg(feature = "schedule-first")]
+        add_scoped_system_driver(app, bevy_app::First);
+        #[cfg(feature = "schedule-pre-update")]
+        add_scoped_system_driver(app, bevy_app::PreUpdate);
+        #[cfg(feature = "schedule-update")]
+        add_scoped_system_driver(app, bevy_app::Update);
+        #[cfg(feature = "schedule-post-update")]
+        add_scoped_system_driver(app, bevy_app::PostUpdate);
+        #[cfg(feature = "schedule-last")]
+        add_scoped_system_driver(app, bevy_app::Last);
+    }
+}
+
 /// Collects declarations while a recipe runs.
 ///
 /// Signals and memos are materialized before the scene is applied, while
-/// effects are materialized after it. Nothing is spawned until the view is
+/// effects, systems, and observers are materialized after it. Systems and
+/// observers wait until the whole view tree is mounted, so they cannot observe
+/// or run during view construction. Nothing is spawned until the view is
 /// actually spawned, so every spawn gets its own independent state.
 #[derive(Default)]
 pub struct ComposeBuilder {
     state: Vec<Declaration>,
     effects: Vec<Declaration>,
+    systems: Vec<Declaration>,
+    observers: Vec<Declaration>,
 }
 
 impl ComposeBuilder {
@@ -60,6 +175,55 @@ impl ComposeBuilder {
         }));
     }
 
+    /// Declares a system that runs at the scoped system driver installed for
+    /// `schedule`.
+    pub fn system<L, M, S>(&mut self, schedule: L, system: S)
+    where
+        L: ScheduleLabel,
+        S: IntoSystem<(), (), M> + Send + 'static,
+    {
+        let schedule = schedule.intern();
+        self.systems.push(Box::new(move |world, owner| {
+            assert_scoped_system_driver(world, schedule);
+
+            let id = world.register_system(system);
+            let entity = id.entity();
+            world
+                .entity_mut(entity)
+                .insert((ScopedSystem { schedule }, ScopeMemberOf(owner)));
+        }));
+    }
+
+    /// Declares a global observer owned by the view.
+    pub fn observer<M, S>(&mut self, observer: S)
+    where
+        S: IntoObserver<M> + 'static,
+    {
+        self.observers.push(Box::new(move |world, owner| {
+            let id = world.add_observer(observer).id();
+            world.entity_mut(id).insert(ScopeMemberOf(owner));
+        }));
+    }
+
+    /// Declares an observer that watches entity events targeting `target`.
+    ///
+    /// The target is resolved when behaviors are materialized, after the scene
+    /// has bound node handles.
+    pub fn observer_on<M, S>(&mut self, target: EntityHandle, observer: S)
+    where
+        S: IntoEntityObserver<M> + 'static,
+    {
+        self.observers.push(Box::new(move |world, owner| {
+            let target = target.get_entity();
+            if world.get_entity(target).is_err() {
+                panic!("observer target entity {target:?} is not alive");
+            }
+
+            let entity = world.spawn(observer.into_observer_for_entity(target)).id();
+            world.entity_mut(entity).insert(ScopeMemberOf(owner));
+        }));
+    }
+
     /// Spawns the declared state before the scene is applied.
     pub fn materialize_state(&mut self, world: &mut World, owner: Entity) {
         for declaration in self.state.drain(..) {
@@ -70,6 +234,17 @@ impl ComposeBuilder {
     /// Spawns the declared effects after the scene is applied.
     pub fn materialize_effects(&mut self, world: &mut World, owner: Entity) {
         for declaration in self.effects.drain(..) {
+            declaration(world, owner);
+        }
+    }
+
+    /// Spawns the declared systems and observers after the scene and its
+    /// child views have been mounted.
+    pub fn materialize_behaviors(&mut self, world: &mut World, owner: Entity) {
+        for declaration in self.systems.drain(..) {
+            declaration(world, owner);
+        }
+        for declaration in self.observers.drain(..) {
             declaration(world, owner);
         }
     }
@@ -153,4 +328,35 @@ where
     F: FnMut(EffectContext) + Send + Sync + 'static,
 {
     with_current_builder(|builder| builder.effect(function));
+}
+
+/// Declares a system for the scoped system driver installed for `schedule`.
+///
+/// Must be called while a declaration context is active.
+pub fn system<L, M, S>(schedule: L, system: S)
+where
+    L: ScheduleLabel,
+    S: IntoSystem<(), (), M> + Send + 'static,
+{
+    with_current_builder(|builder| builder.system(schedule, system));
+}
+
+/// Declares a global observer owned by the current view.
+///
+/// Must be called while a declaration context is active.
+pub fn observer<M, S>(observer: S)
+where
+    S: IntoObserver<M> + 'static,
+{
+    with_current_builder(|builder| builder.observer(observer));
+}
+
+/// Declares an observer for entity events targeting `target`.
+///
+/// Must be called while a declaration context is active.
+pub fn observer_on<M, S>(target: EntityHandle, observer: S)
+where
+    S: IntoEntityObserver<M> + 'static,
+{
+    with_current_builder(|builder| builder.observer_on(target, observer));
 }

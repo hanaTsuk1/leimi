@@ -3,6 +3,15 @@ name = "leimi_compose"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+default = []
+schedule-first = []
+schedule-pre-update = []
+schedule-update = []
+schedule-post-update = []
+schedule-last = []
+
 [dependencies]
+bevy_app = "0.20.1"
 bevy_ecs = "0.20.1"
 leimi_reactivity = { path = "../leimi_reactivity" }

@@ -19,6 +19,11 @@ leimi_view_macros = { path = "../leimi_view_macros" }
 default = ["asset", "ui"]
 asset = ["dep:bevy_asset"]
 ui = ["asset", "dep:bevy_math", "dep:bevy_text", "dep:bevy_ui"]
+schedule-first = ["leimi_compose/schedule-first"]
+schedule-pre-update = ["leimi_compose/schedule-pre-update"]
+schedule-update = ["leimi_compose/schedule-update"]
+schedule-post-update = ["leimi_compose/schedule-post-update"]
+schedule-last = ["leimi_compose/schedule-last"]
 
 [dev-dependencies]
 bevy_asset = "0.20.1"
