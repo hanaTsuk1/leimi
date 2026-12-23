@@ -5,16 +5,16 @@
 //! takes it back after the recipe finishes. Declarations are not spawned until
 //! the owner materializes them, so every spawned view gets independent state.
 
-use std::{cell::RefCell, collections::HashSet};
+use std::{cell::RefCell, collections::HashSet, marker::PhantomData};
 
 use bevy_app::{App, Plugin};
 use bevy_ecs::{
     component::Component,
-    entity::Entity,
+    entity::{Entities, Entity},
     observer::{IntoEntityObserver, IntoObserver},
     resource::Resource,
     schedule::{InternedScheduleLabel, IntoScheduleConfigs, ScheduleLabel, SystemSet},
-    system::{IntoSystem, SystemId},
+    system::{Commands, In, IntoSystem, SystemId, SystemParam},
     world::World,
 };
 use leimi_reactivity::{
@@ -23,6 +23,69 @@ use leimi_reactivity::{
 };
 
 type Declaration = Box<dyn FnOnce(&mut World, Entity) + Send + 'static>;
+
+/// A typed handle to a view-owned operation handler system.
+pub struct Operation<T> {
+    entity: EntityHandle,
+    marker: PhantomData<fn(T)>,
+}
+
+impl<T> Clone for Operation<T> {
+    fn clone(&self) -> Self {
+        Self {
+            entity: self.entity.clone(),
+            marker: PhantomData,
+        }
+    }
+}
+
+impl<T> Operation<T> {
+    fn new() -> Self {
+        Self {
+            entity: EntityHandle::new(),
+            marker: PhantomData,
+        }
+    }
+
+    fn bind(&self, entity: Entity) {
+        self.entity.bind(entity);
+    }
+}
+
+/// Sends operations from a system or observer.
+#[derive(SystemParam)]
+pub struct Operations<'w, 's> {
+    commands: Commands<'w, 's>,
+    entities: &'w Entities,
+}
+
+impl Operations<'_, '_> {
+    /// Sends one request to the operation's handler system.
+    ///
+    /// Every send queues a separate handler invocation, in order. The handler
+    /// runs when the sending system's commands are flushed.
+    ///
+    /// # Panics
+    /// Panics if the operation has not been bound or its target was despawned.
+    #[track_caller]
+    pub fn send<T: Send + Sync + 'static>(&mut self, operation: &Operation<T>, request: T) {
+        let entity = operation.entity.try_get_entity().unwrap_or_else(|| {
+            panic!("operation target is not bound; the view has not been spawned yet")
+        });
+        if !self.entities.contains(entity) {
+            panic!("operation target entity {entity:?} has been despawned");
+        }
+
+        self.commands.queue(move |world: &mut World| {
+            if world.get_entity(entity).is_err() {
+                panic!("operation target entity {entity:?} was despawned before its request ran");
+            }
+            world
+                .run_system_with(SystemId::<In<T>, ()>::from_entity(entity), request)
+                .unwrap_or_else(|error| panic!("operation handler failed: {error:?}"));
+        });
+    }
+}
 
 /// Ties entities created for a declaration to the view owner that created
 /// them. Despawning the owner despawns these entities too.
@@ -137,6 +200,7 @@ pub struct ComposeBuilder {
     state: Vec<Declaration>,
     effects: Vec<Declaration>,
     systems: Vec<Declaration>,
+    operations: Vec<Declaration>,
     observers: Vec<Declaration>,
 }
 
@@ -194,6 +258,26 @@ impl ComposeBuilder {
         }));
     }
 
+    /// Declares an operation handler and returns its send handle.
+    ///
+    /// The handler runs once for every request sent through
+    /// [`Operations::send`], with the request as its `In<T>` input.
+    pub fn operation<T, M, S>(&mut self, handler: S) -> Operation<T>
+    where
+        T: Send + Sync + 'static,
+        S: IntoSystem<In<T>, (), M> + Send + 'static,
+    {
+        let handle = Operation::new();
+        let bound = handle.clone();
+        self.operations.push(Box::new(move |world, owner| {
+            let id = world.register_system(handler);
+            let entity = id.entity();
+            world.entity_mut(entity).insert(ScopeMemberOf(owner));
+            bound.bind(entity);
+        }));
+        handle
+    }
+
     /// Declares a global observer owned by the view.
     pub fn observer<M, S>(&mut self, observer: S)
     where
@@ -242,6 +326,9 @@ impl ComposeBuilder {
     /// child views have been mounted.
     pub fn materialize_behaviors(&mut self, world: &mut World, owner: Entity) {
         for declaration in self.systems.drain(..) {
+            declaration(world, owner);
+        }
+        for declaration in self.operations.drain(..) {
             declaration(world, owner);
         }
         for declaration in self.observers.drain(..) {
@@ -339,6 +426,18 @@ where
     S: IntoSystem<(), (), M> + Send + 'static,
 {
     with_current_builder(|builder| builder.system(schedule, system));
+}
+
+/// Declares an operation handler and returns its send handle.
+///
+/// The handler runs once for every request sent through [`Operations::send`].
+/// Must be called while a declaration context is active.
+pub fn operation<T, M, S>(handler: S) -> Operation<T>
+where
+    T: Send + Sync + 'static,
+    S: IntoSystem<In<T>, (), M> + Send + 'static,
+{
+    with_current_builder(|builder| builder.operation(handler))
 }
 
 /// Declares a global observer owned by the current view.
