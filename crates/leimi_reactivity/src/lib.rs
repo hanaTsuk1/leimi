@@ -6,7 +6,7 @@ use std::{
 
 use bevy_app::{App, MainScheduleOrder, Plugin, SpawnScene};
 use bevy_ecs::{
-    change_detection::DetectChanges,
+    change_detection::{DetectChanges, DetectChangesMut},
     component::{Component, Mutable},
     entity::{Entity, EntityHashSet},
     lifecycle::HookContext,
@@ -175,6 +175,26 @@ impl<'qw, 'qs, 'cw, 'cs, 'a> EffectContext<'qw, 'qs, 'cw, 'cs, 'a> {
             cb(value);
         } else {
             panic!("entity has no signal while calling `set`");
+        }
+    }
+
+    /// Mutates a signal only when the value actually changes.
+    #[track_caller]
+    pub fn set_if_neq<T: 'static + PartialEq + Clone>(
+        &mut self,
+        entity: Entity,
+        cb: impl FnOnce(&mut T),
+    ) {
+        if let Ok(mut signal) = self.signals.get_mut(entity) {
+            let value = signal.bypass_change_detection().get_mut::<T>();
+            let mut next = value.clone();
+            cb(&mut next);
+            if next != *value {
+                *value = next;
+                signal.set_changed();
+            }
+        } else {
+            panic!("entity has no signal while calling `set_if_neq`");
         }
     }
 
@@ -522,9 +542,11 @@ impl Plugin for ReactivityPlugin {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
     use bevy_app::{PostUpdate, Update};
-    use bevy_ecs::system::ResMut;
+    use bevy_ecs::system::{ResMut, RunSystemOnce};
 
     #[derive(Resource, Default)]
     struct Order(Vec<&'static str>);
@@ -582,6 +604,53 @@ mod tests {
         let world = app.world_mut();
         let effect_dependency = world.entity(memo).get::<EffectDependency>().unwrap();
         assert_eq!(effect_dependency.0.len(), 1);
+    }
+
+    #[derive(Resource, Default)]
+    struct Runs(AtomicUsize);
+
+    #[test]
+    fn set_if_neq_does_not_notify_when_unchanged() {
+        let mut app = App::new();
+        app.add_plugins(ReactivityPlugin);
+        app.init_resource::<Runs>();
+
+        let (owner, signal_entity) = {
+            let world = app.world_mut();
+            let owner = world.spawn_owner().id();
+            let signal = world.spawn_signal(0u32, owner).id();
+            (owner, signal)
+        };
+        let handle: SignalHandle<u32> = SignalHandle::from_entity(signal_entity);
+
+        let effect_handle = handle.clone();
+        app.world_mut().spawn_effect(
+            move |ctx| {
+                let _ = ctx.get::<u32>(effect_handle.get_entity());
+                ctx.resource::<Runs>().0.fetch_add(1, Ordering::SeqCst);
+            },
+            owner,
+        );
+        app.update();
+        assert_eq!(app.world().resource::<Runs>().0.load(Ordering::SeqCst), 1);
+
+        let setter = handle.clone();
+        app.world_mut()
+            .run_system_once(move |mut signals: SignalQuery| {
+                signals.set_if_neq(&setter, |value| *value = 0);
+            })
+            .unwrap();
+        app.update();
+        assert_eq!(app.world().resource::<Runs>().0.load(Ordering::SeqCst), 1);
+
+        let setter = handle;
+        app.world_mut()
+            .run_system_once(move |mut signals: SignalQuery| {
+                signals.set_if_neq(&setter, |value| *value = 1);
+            })
+            .unwrap();
+        app.update();
+        assert_eq!(app.world().resource::<Runs>().0.load(Ordering::SeqCst), 2);
     }
 
     #[test]

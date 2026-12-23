@@ -4,7 +4,7 @@ use std::{
 };
 
 use bevy_ecs::{
-    change_detection::ComponentTicks,
+    change_detection::{ComponentTicks, DetectChangesMut},
     entity::Entity,
     system::{Query, SystemParam},
     world::World,
@@ -153,6 +153,15 @@ impl<T: 'static> SignalHandle<T> {
     #[track_caller]
     pub fn set(&self, ctx: &mut EffectContext, function: impl Fn(&mut T)) {
         ctx.set(self.get_entity(), function);
+    }
+
+    /// Mutates the signal value only when it actually changes.
+    #[track_caller]
+    pub fn set_if_neq(&self, ctx: &mut EffectContext, function: impl FnOnce(&mut T))
+    where
+        T: PartialEq + Clone,
+    {
+        ctx.set_if_neq(self.get_entity(), function);
     }
 }
 
@@ -323,6 +332,26 @@ impl<'w, 's> SignalQuery<'w, 's> {
             .expect("signal handle must point to a live signal entity");
         let value = signal.get_mut::<T>();
         cb(value);
+    }
+
+    /// Mutates the signal value only when it actually changes.
+    #[track_caller]
+    pub fn set_if_neq<T: 'static + PartialEq + Clone>(
+        &mut self,
+        handle: &SignalHandle<T>,
+        cb: impl FnOnce(&mut T),
+    ) {
+        let mut signal = self
+            .query
+            .get_mut(handle.get_entity())
+            .expect("signal handle must point to a live signal entity");
+        let value = signal.bypass_change_detection().get_mut::<T>();
+        let mut next = value.clone();
+        cb(&mut next);
+        if next != *value {
+            *value = next;
+            signal.set_changed();
+        }
     }
 
     /// Reads the value associated with `handle` without registering a reactive dependency.
