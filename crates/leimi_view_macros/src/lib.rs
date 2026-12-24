@@ -9,6 +9,7 @@ use syn::{
     punctuated::Punctuated,
     spanned::Spanned,
     visit::{self, Visit},
+    visit_mut::{self, VisitMut},
 };
 
 /// Builds a view from reactive declarations and a final `bsn!` or
@@ -182,7 +183,6 @@ fn expand_recipe(
     let mut component_capture_bindings = TokenStream2::new();
     for capture in &component_captures {
         component_capture_bindings.extend(quote! {
-            #[allow(unused_variables)]
             let #capture = #capture.clone();
         });
     }
@@ -193,9 +193,7 @@ fn expand_recipe(
         let handle = binding_handle_ident(*target);
         let marker = binding_marker_ident(*target);
         binding_declarations.extend(quote! {
-            #[allow(unused_variables)]
             let #handle = #runtime::NodeHandle::new();
-            #[allow(unused_variables)]
             let #marker = #runtime::BindNode(#handle.clone());
         });
     }
@@ -440,7 +438,7 @@ fn expand_recipe(
     let mut handle_declarations = TokenStream2::new();
     for (name, hidden) in &node_bindings {
         handle_declarations.extend(quote! {
-            #[allow(non_snake_case, unused_variables)]
+            #[allow(non_snake_case)]
             let #name = #runtime::NodeHandle::new();
             let #hidden = #name.clone();
         });
@@ -477,6 +475,8 @@ fn rewrite_dsl_statement(
     handles_in_scope: &mut Vec<Ident>,
     local_names: &[Ident],
 ) -> syn::Result<()> {
+    clone_handle_call_arguments(statement, handles_in_scope);
+
     match statement {
         Stmt::Local(local) => {
             let local_name = simple_pattern_name(&local.pat);
@@ -539,6 +539,125 @@ fn remove_handle(handles: &mut Vec<Ident>, name: &Ident) {
     handles.retain(|handle| handle != name);
 }
 
+struct HandleArgCloner<'a> {
+    handles: &'a [Ident],
+    scopes: Vec<Vec<Ident>>,
+}
+
+impl<'a> HandleArgCloner<'a> {
+    fn new(handles: &'a [Ident]) -> Self {
+        Self {
+            handles,
+            scopes: vec![Vec::new()],
+        }
+    }
+
+    fn is_bound(&self, name: &Ident) -> bool {
+        self.scopes.iter().flatten().any(|bound| bound == name)
+    }
+
+    fn clone_handle_argument(&self, argument: &mut Expr) {
+        let Expr::Path(path) = argument else {
+            return;
+        };
+        let Some(ident) = simple_ident_path(path) else {
+            return;
+        };
+        if !contains_ident(self.handles, ident) || self.is_bound(ident) {
+            return;
+        }
+
+        let cloned = quote! { #ident.clone() };
+        if let Ok(cloned) = syn::parse2::<Expr>(cloned) {
+            *argument = cloned;
+        }
+    }
+
+    fn bind_pattern(&mut self, pat: &Pat) {
+        if let Some(scope) = self.scopes.last_mut() {
+            collect_pat_bindings(pat, scope);
+        }
+    }
+}
+
+impl VisitMut for HandleArgCloner<'_> {
+    fn visit_expr_call_mut(&mut self, expression: &mut syn::ExprCall) {
+        for argument in &mut expression.args {
+            self.clone_handle_argument(argument);
+        }
+        visit_mut::visit_expr_call_mut(self, expression);
+    }
+
+    fn visit_expr_method_call_mut(&mut self, expression: &mut syn::ExprMethodCall) {
+        for argument in &mut expression.args {
+            self.clone_handle_argument(argument);
+        }
+        visit_mut::visit_expr_method_call_mut(self, expression);
+    }
+
+    fn visit_expr_closure_mut(&mut self, expression: &mut syn::ExprClosure) {
+        let mut scope = Vec::new();
+        for input in &expression.inputs {
+            collect_pat_bindings(input, &mut scope);
+        }
+        self.scopes.push(scope);
+        self.visit_expr_mut(&mut expression.body);
+        self.scopes.pop();
+    }
+
+    fn visit_expr_block_mut(&mut self, expression: &mut syn::ExprBlock) {
+        self.scopes.push(Vec::new());
+        for statement in &mut expression.block.stmts {
+            self.visit_stmt_mut(statement);
+        }
+        self.scopes.pop();
+    }
+
+    fn visit_expr_for_loop_mut(&mut self, expression: &mut syn::ExprForLoop) {
+        self.visit_expr_mut(&mut expression.expr);
+        let mut scope = Vec::new();
+        collect_pat_bindings(&expression.pat, &mut scope);
+        self.scopes.push(scope);
+        self.visit_block_mut(&mut expression.body);
+        self.scopes.pop();
+    }
+
+    fn visit_arm_mut(&mut self, arm: &mut syn::Arm) {
+        let mut scope = Vec::new();
+        collect_pat_bindings(&arm.pat, &mut scope);
+        self.scopes.push(scope);
+        if let Some((_, guard)) = &mut arm.guard {
+            self.visit_expr_mut(guard);
+        }
+        self.visit_expr_mut(&mut arm.body);
+        self.scopes.pop();
+    }
+
+    fn visit_stmt_mut(&mut self, statement: &mut Stmt) {
+        match statement {
+            Stmt::Local(local) => {
+                if let Some(init) = &mut local.init {
+                    self.visit_expr_mut(&mut init.expr);
+                    if let Some((_, diverge)) = &mut init.diverge {
+                        self.visit_expr_mut(diverge);
+                    }
+                }
+                self.bind_pattern(&local.pat);
+            }
+            Stmt::Expr(expression, _) => self.visit_expr_mut(expression),
+            Stmt::Macro(_) | Stmt::Item(_) => {}
+        }
+    }
+}
+
+fn clone_handle_call_arguments(statement: &mut Stmt, handles: &[Ident]) {
+    if handles.is_empty() {
+        return;
+    }
+    let mut cloner = HandleArgCloner::new(handles);
+    cloner.visit_stmt_mut(statement);
+}
+
 fn wrap_first_closure(
     args: &mut Punctuated<Expr, Token![,]>,
     handles_in_scope: &[Ident],
@@ -547,7 +666,15 @@ fn wrap_first_closure(
     let Some(first) = args.first_mut() else {
         return Ok(Vec::new());
     };
+
+    // Clone handle arguments used by calls inside the closure before wrapping.
+    // The closure receives its own clones below, so it stays callable multiple
+    // times even when a handle is moved into a nested call.
+    let mut cloner = HandleArgCloner::new(handles_in_scope);
+    cloner.visit_expr_mut(first);
+
     let outer_captures = collect_value_outer_captures(first, local_names);
+    let used_handles = collect_used_handles(first, handles_in_scope, local_names);
     let Expr::Closure(closure) = first else {
         return Ok(outer_captures);
     };
@@ -555,20 +682,38 @@ fn wrap_first_closure(
     if closure.capture.is_none() {
         closure.capture = Some(Default::default());
     }
-    let binds = handles_in_scope.iter().map(|handle| {
+    let binds = used_handles.iter().map(|handle| {
         quote! {
-            #[allow(unused_variables)]
             let #handle = #handle.clone();
         }
     });
-    let outer_binds = outer_captures.iter().map(|capture| {
-        quote! {
-            #[allow(unused_variables)]
-            let #capture = #capture.clone();
-        }
-    });
+    let outer_binds = outer_captures
+        .iter()
+        .filter(|capture| !contains_ident(&used_handles, capture))
+        .map(|capture| {
+            quote! {
+                let #capture = #capture.clone();
+            }
+        });
     *first = syn::parse2(quote! { { #(#binds)* #(#outer_binds)* #closure } })?;
     Ok(outer_captures)
+}
+
+fn collect_used_handles(expr: &Expr, handles: &[Ident], local_names: &[Ident]) -> Vec<Ident> {
+    // `local_names` contains the handles themselves, so temporarily remove them
+    // to let capture analysis report which handles the expression actually
+    // uses. Patterns inside the expression (closure parameters, local lets,
+    // match arms) are still treated as bindings by the analyzer.
+    let mut locals = local_names.to_vec();
+    locals.retain(|name| !contains_ident(handles, name));
+
+    let mut used = Vec::new();
+    for capture in collect_value_outer_captures(expr, &locals) {
+        if contains_ident(handles, &capture) {
+            add_ident_unique(&mut used, capture);
+        }
+    }
+    used
 }
 
 fn collect_pat_bindings(pat: &Pat, names: &mut Vec<Ident>) {

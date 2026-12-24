@@ -29,8 +29,7 @@ fn app() -> impl View {
 
 fn hover_button() -> impl View {
     view! {
-        // `button` is the NodeHandle generated for `#button` below.
-        let hovered = component_signal(button.clone(), |value: Option<&Hovered>| {
+        let hovered = component_signal(button, |value: Option<&Hovered>| {
             value.is_some_and(Hovered::get)
         });
 

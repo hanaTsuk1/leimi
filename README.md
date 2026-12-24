@@ -217,7 +217,7 @@ fn sync_hovered(
 ```rust
 fn hover_button() -> impl View {
     view! {
-        let hovered = component_signal(button.clone(), |value: Option<&Hovered>| {
+        let hovered = component_signal(button, |value: Option<&Hovered>| {
             value.is_some_and(Hovered::get)
         });
 
@@ -237,6 +237,9 @@ fn hover_button() -> impl View {
 ## view! 和 bsn! 结合
 
 - `#text` 会在 view 里生成同名 `text`，用于获取 bsn entity
-- `memo` / `effect` / `on` 的闭包以及 `>child(...)` 的参数会自动处理捕获值的 clone/move
+- `memo` / `effect` / `on` 的闭包只会 clone 实际用到的已知 handle
+- 普通函数调用中直接作为参数传出的已知 handle 会被自动 clone
+- `>child(...)` 的参数会自动处理捕获值的 clone/move
+- 宏无法获知类型的外层捕获（例如 view 函数自己的 `EntityHandle` 参数）仍需显式 clone
 - `>child()` 会在当前实体上挂载子 view
 - 父 view 的 handle 可以直接作为子 view 函数的参数传入
