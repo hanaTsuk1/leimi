@@ -7,18 +7,24 @@
 
 use bevy_app::{App, Plugin};
 
-#[cfg(feature = "window")]
-pub mod window;
+#[cfg(feature = "use_hover")]
+pub mod use_hover;
+#[cfg(feature = "use_window_size")]
+pub mod use_window_size;
 
-#[cfg(feature = "window")]
-pub use window::{UseWindowSize, WindowUsePlugin, use_window_size};
+#[cfg(feature = "use_hover")]
+pub use use_hover::{UseHoverPlugin, use_hover};
+#[cfg(feature = "use_window_size")]
+pub use use_window_size::{UseWindowSize, UseWindowSizePlugin, use_window_size};
 
 /// Mounts every use capability enabled by this crate's cargo features.
 pub struct LeimiUsePlugin;
 
 impl Plugin for LeimiUsePlugin {
     fn build(&self, #[allow(unused_variables)] app: &mut App) {
-        #[cfg(feature = "window")]
-        app.add_plugins(WindowUsePlugin);
+        #[cfg(feature = "use_hover")]
+        app.add_plugins(UseHoverPlugin);
+        #[cfg(feature = "use_window_size")]
+        app.add_plugins(UseWindowSizePlugin);
     }
 }

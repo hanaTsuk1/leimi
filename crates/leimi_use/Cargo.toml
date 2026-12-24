@@ -5,12 +5,14 @@ edition = "2024"
 
 [features]
 default = []
-window = ["dep:bevy_math", "dep:bevy_window"]
+use_hover = ["dep:bevy_picking"]
+use_window_size = ["dep:bevy_math", "dep:bevy_window"]
 
 [dependencies]
 bevy_app = "0.20.1"
 bevy_ecs = "0.20.1"
 bevy_math = { version = "0.20.1", optional = true }
+bevy_picking = { version = "0.20.1", optional = true }
 bevy_window = { version = "0.20.1", optional = true }
 leimi_compose = { path = "../leimi_compose" }
 leimi_reactivity = { path = "../leimi_reactivity" }
@@ -21,6 +23,11 @@ bevy_scene = "0.20.1"
 leimi = { path = "../.." }
 
 [[test]]
-name = "window"
-path = "tests/window.rs"
-required-features = ["window"]
+name = "use_hover"
+path = "tests/use_hover.rs"
+required-features = ["use_hover"]
+
+[[test]]
+name = "use_window_size"
+path = "tests/use_window_size.rs"
+required-features = ["use_window_size"]

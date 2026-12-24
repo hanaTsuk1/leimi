@@ -43,9 +43,9 @@ impl WindowSizeRegistry {
 }
 
 /// Mounts the shared window-size system.
-pub struct WindowUsePlugin;
+pub struct UseWindowSizePlugin;
 
-impl Plugin for WindowUsePlugin {
+impl Plugin for UseWindowSizePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<WindowSizeRegistry>();
         app.add_systems(Update, sync_window_size.run_if(has_window_size_subscribers));
@@ -62,7 +62,7 @@ pub struct UseWindowSize {
 
 /// Returns reactive access to the primary window's size.
 ///
-/// Requires [`WindowUsePlugin`] to be mounted. Calling this hook registers its
+/// Requires [`UseWindowSizePlugin`] to be mounted. Calling this hook registers its
 /// signal with the plugin; the shared system only runs while at least one
 /// signal is registered.
 pub fn use_window_size() -> UseWindowSize {
@@ -72,7 +72,7 @@ pub fn use_window_size() -> UseWindowSize {
     on_mount(move |world, _owner| {
         let mut registry = world
             .get_resource_mut::<WindowSizeRegistry>()
-            .expect("use_window_size requires WindowUsePlugin");
+            .expect("use_window_size requires UseWindowSizePlugin");
         registry.subscribe(registration.clone());
     });
 
