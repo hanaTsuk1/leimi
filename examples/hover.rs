@@ -33,7 +33,7 @@ fn hover_button() -> impl View {
             value.is_some_and(Hovered::get)
         });
 
-        let background = memo(move |ctx| {
+        let background = memo(|ctx| {
             if *hovered.get(&ctx) {
                 Color::srgb(0.20, 0.42, 0.72)
             } else {

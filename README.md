@@ -237,9 +237,9 @@ fn hover_button() -> impl View {
 ## view! 和 bsn! 结合
 
 - `#text` 会在 view 里生成同名 `text`，用于获取 bsn entity
-- `memo` / `effect` / `on` 的闭包只会 clone 实际用到的已知 handle
-- 普通函数调用中直接作为参数传出的已知 handle 会被自动 clone
+- `memo` / `effect` / `on` 的闭包会自动 move，并只 clone 实际用到的 handle
+- 普通函数调用中直接作为参数传出的已知 handle 和外层捕获值会自动 clone
 - `>child(...)` 的参数会自动处理捕获值的 clone/move
-- 宏无法获知类型的外层捕获（例如 view 函数自己的 `EntityHandle` 参数）仍需显式 clone
+- 由任意函数返回的本地 handle（例如 `operation`、`component_signal`）被多个闭包复用时仍需显式 clone；传给 `system` / `on_mount` 等普通回调的闭包也仍需自行处理捕获
 - `>child()` 会在当前实体上挂载子 view
 - 父 view 的 handle 可以直接作为子 view 函数的参数传入

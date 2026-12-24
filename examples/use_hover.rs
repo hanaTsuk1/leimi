@@ -30,7 +30,7 @@ fn app() -> impl View {
 fn hover_button() -> impl View {
     view! {
         let hovered = use_hover(button);
-        let background = memo(move |ctx| {
+        let background = memo(|ctx| {
             if *hovered.get(&ctx) {
                 Color::srgb(0.20, 0.42, 0.72)
             } else {

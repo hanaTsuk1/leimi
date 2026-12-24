@@ -36,7 +36,7 @@ fn window_panel() -> impl View {
         let size = window.size;
         let set_size = window.set_size;
 
-        let label = memo(move |ctx| {
+        let label = memo(|ctx| {
             let size = *size.get(&ctx);
             format!("Window size: {:.0} x {:.0}", size.x, size.y)
         });
@@ -72,13 +72,13 @@ fn preset_row(set_size: Operation<Vec2>) -> impl View {
                 flex_wrap: FlexWrap::Wrap,
             }
             Children [
-                >preset_button("640 x 480", Vec2::new(640., 480.), set_size.clone())
+                >preset_button("640 x 480", Vec2::new(640., 480.), set_size)
                 --
-                >preset_button("800 x 600", Vec2::new(800., 600.), set_size.clone())
+                >preset_button("800 x 600", Vec2::new(800., 600.), set_size)
                 --
-                >preset_button("1280 x 720", Vec2::new(1280., 720.), set_size.clone())
+                >preset_button("1280 x 720", Vec2::new(1280., 720.), set_size)
                 --
-                >preset_button("1920 x 1080", Vec2::new(1920., 1080.), set_size.clone())
+                >preset_button("1920 x 1080", Vec2::new(1920., 1080.), set_size)
             ]
         }
     }

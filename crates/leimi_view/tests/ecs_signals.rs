@@ -41,7 +41,6 @@ fn setup_app() -> App {
 
 fn component_view(target: EntityHandle) -> impl View {
     view! {
-        let target = target.clone();
         let value = component_signal(target, |value: Option<&Value>| value.map(|value| value.0));
         let captured = value.clone();
 
@@ -64,7 +63,7 @@ fn resource_view() -> impl View {
         });
 
         on_mount(move |world, _owner| {
-            world.resource_mut::<CapturedResource>().0 = Some(value.clone());
+            world.resource_mut::<CapturedResource>().0 = Some(value);
         });
 
         bsn! {

@@ -124,9 +124,7 @@ fn message_system_view() -> impl View {
 
 fn targeted_observer_view(target: EntityHandle) -> impl View {
     view! {
-        let observer_target = target.clone();
-
-        observer_on(observer_target, |_: On<Bump>, mut observed: ResMut<Targeted>| {
+        observer_on(target, |_: On<Bump>, mut observed: ResMut<Targeted>| {
             observed.0 += 1;
         });
 

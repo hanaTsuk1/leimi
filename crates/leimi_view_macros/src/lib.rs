@@ -475,7 +475,7 @@ fn rewrite_dsl_statement(
     handles_in_scope: &mut Vec<Ident>,
     local_names: &[Ident],
 ) -> syn::Result<()> {
-    clone_handle_call_arguments(statement, handles_in_scope);
+    clone_call_arguments(statement, handles_in_scope, local_names);
 
     match statement {
         Stmt::Local(local) => {
@@ -539,15 +539,17 @@ fn remove_handle(handles: &mut Vec<Ident>, name: &Ident) {
     handles.retain(|handle| handle != name);
 }
 
-struct HandleArgCloner<'a> {
+struct CallArgCloner<'a> {
     handles: &'a [Ident],
+    locals: &'a [Ident],
     scopes: Vec<Vec<Ident>>,
 }
 
-impl<'a> HandleArgCloner<'a> {
-    fn new(handles: &'a [Ident]) -> Self {
+impl<'a> CallArgCloner<'a> {
+    fn new(handles: &'a [Ident], locals: &'a [Ident]) -> Self {
         Self {
             handles,
+            locals,
             scopes: vec![Vec::new()],
         }
     }
@@ -556,14 +558,21 @@ impl<'a> HandleArgCloner<'a> {
         self.scopes.iter().flatten().any(|bound| bound == name)
     }
 
-    fn clone_handle_argument(&self, argument: &mut Expr) {
+    fn clone_argument(&self, argument: &mut Expr) {
         let Expr::Path(path) = argument else {
             return;
         };
         let Some(ident) = simple_ident_path(path) else {
             return;
         };
-        if !contains_ident(self.handles, ident) || self.is_bound(ident) {
+        if self.is_bound(ident) {
+            return;
+        }
+        if !contains_ident(self.handles, ident)
+            && (contains_ident(self.locals, ident)
+                || is_uppercase_ident(ident)
+                || is_reserved_ident(ident))
+        {
             return;
         }
 
@@ -580,17 +589,17 @@ impl<'a> HandleArgCloner<'a> {
     }
 }
 
-impl VisitMut for HandleArgCloner<'_> {
+impl VisitMut for CallArgCloner<'_> {
     fn visit_expr_call_mut(&mut self, expression: &mut syn::ExprCall) {
         for argument in &mut expression.args {
-            self.clone_handle_argument(argument);
+            self.clone_argument(argument);
         }
         visit_mut::visit_expr_call_mut(self, expression);
     }
 
     fn visit_expr_method_call_mut(&mut self, expression: &mut syn::ExprMethodCall) {
         for argument in &mut expression.args {
-            self.clone_handle_argument(argument);
+            self.clone_argument(argument);
         }
         visit_mut::visit_expr_method_call_mut(self, expression);
     }
@@ -650,11 +659,8 @@ impl VisitMut for HandleArgCloner<'_> {
     }
 }
 
-fn clone_handle_call_arguments(statement: &mut Stmt, handles: &[Ident]) {
-    if handles.is_empty() {
-        return;
-    }
-    let mut cloner = HandleArgCloner::new(handles);
+fn clone_call_arguments(statement: &mut Stmt, handles: &[Ident], locals: &[Ident]) {
+    let mut cloner = CallArgCloner::new(handles, locals);
     cloner.visit_stmt_mut(statement);
 }
 
@@ -667,10 +673,11 @@ fn wrap_first_closure(
         return Ok(Vec::new());
     };
 
-    // Clone handle arguments used by calls inside the closure before wrapping.
+    // Clone call arguments (handles and outer captures) inside the closure
+    // before wrapping.
     // The closure receives its own clones below, so it stays callable multiple
     // times even when a handle is moved into a nested call.
-    let mut cloner = HandleArgCloner::new(handles_in_scope);
+    let mut cloner = CallArgCloner::new(handles_in_scope, local_names);
     cloner.visit_expr_mut(first);
 
     let outer_captures = collect_value_outer_captures(first, local_names);
