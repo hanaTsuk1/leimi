@@ -90,6 +90,32 @@ fn card() -> impl View {
 Bevy 内置组件（`Text`、`ImageNode`、`TextFont` 等）可直接使用；类型转换由 `BindValue` 处理，已内置常见 UI/文本类型。
 具名字段和元组字段都支持；元组组件里 `bind` 参数后面不能再跟普通参数。
 
+## 条件组件
+
+`if` / `else` 可以直接包组件 patch，分支里也可以继续写 `bind`：
+
+```rust
+view! {
+    let show = signal(true);
+    let strength = signal(1.0f32);
+
+    bsn! {
+        #root
+        Node
+        if show {
+            Highlight {
+                strength: bind(strength),
+            }
+            Selected
+        } else {
+            Dimmed
+        }
+    }
+}
+```
+
+同一个实体上同一种组件只能绑定一次，重复会在编译期报错；patch 中引用到的局部值需要 `Clone`。移除组件时，会清理已经不再被需要的 required components。
+
 ## 条件渲染
 
 ```rust

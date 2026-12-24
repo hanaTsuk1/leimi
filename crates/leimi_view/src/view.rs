@@ -14,7 +14,10 @@ use bevy_scene::{EntityWorldMutSceneExt, Scene, SceneList, WorldSceneExt};
 use leimi_compose::ComposeBuilder;
 use leimi_reactivity::{ApplyEffectSet, ReactivitySchedule, ReadSignalHandle};
 
-use crate::list::{KeyedList, KeyedListDriver, ListCollection, ListSlotRuntime};
+use crate::{
+    component::{PendingComponentRemovals, retry_pending_component_removals},
+    list::{KeyedList, KeyedListDriver, ListCollection, ListSlotRuntime},
+};
 
 type ChildSpawn =
     Box<dyn FnOnce(&mut World, Entity) -> Result<ViewInstance, BevyError> + Send + 'static>;
@@ -770,6 +773,11 @@ pub struct ViewPlugin;
 
 impl Plugin for ViewPlugin {
     fn build(&self, app: &mut App) {
+        app.init_resource::<PendingComponentRemovals>();
         app.add_systems(ReactivitySchedule, apply_view_slots.after(ApplyEffectSet));
+        app.add_systems(
+            ReactivitySchedule,
+            retry_pending_component_removals.after(ApplyEffectSet),
+        );
     }
 }

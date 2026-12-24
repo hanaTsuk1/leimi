@@ -233,6 +233,117 @@ impl<'qw, 'qs, 'cw, 'cs, 'a> EffectContext<'qw, 'qs, 'cw, 'cs, 'a> {
         unsafe { self.unsafe_world.get_entity(entity).ok()?.get::<T>() }
     }
 
+    /// Returns whether `entity` currently exists in the world.
+    pub fn entity_exists(&self, entity: Entity) -> bool {
+        self.unsafe_world.get_entity(entity).is_ok()
+    }
+
+    /// Queues a command to run when this effect's commands are applied.
+    ///
+    /// This is the escape hatch for structural mutations that need exclusive
+    /// world access, such as applying a scene or removing several components
+    /// together.
+    pub fn queue_command<F>(&mut self, command: F)
+    where
+        F: FnOnce(&mut World) + Send + 'static,
+    {
+        unsafe {
+            self.commands.as_mut_unchecked().queue(command);
+        }
+    }
+
+    /// Returns whether `entity` currently has a `T` component.
+    #[track_caller]
+    pub fn has_component<T: Component>(&self, entity: Entity) -> bool {
+        self.try_get_component::<T>(entity).is_some()
+    }
+
+    /// Inserts `T` on `entity`.
+    ///
+    /// The insertion is queued through commands and becomes visible when the
+    /// effect's commands are applied, after all effects in the schedule ran.
+    ///
+    /// # Panics
+    /// Panics if `entity` does not exist or if `T` is a reactivity component.
+    #[track_caller]
+    pub fn insert_component<T: Component>(&mut self, entity: Entity, value: T) {
+        self.assert_component_context::<T>("insert");
+        assert!(
+            self.entity_exists(entity),
+            "failed to find the entity while inserting the `{}` component",
+            type_name::<T>()
+        );
+        self.queue_insert_component(entity, value);
+    }
+
+    /// Inserts `T` on `entity`, returning `false` if the entity does not exist.
+    #[track_caller]
+    pub fn try_insert_component<T: Component>(&mut self, entity: Entity, value: T) -> bool {
+        self.assert_component_context::<T>("insert");
+        if !self.entity_exists(entity) {
+            return false;
+        }
+        self.queue_insert_component(entity, value);
+        true
+    }
+
+    /// Removes `T` from `entity`.
+    ///
+    /// The removal is queued through commands and becomes visible when the
+    /// effect's commands are applied, after all effects in the schedule ran.
+    ///
+    /// # Panics
+    /// Panics if `entity` does not exist or if `T` is a reactivity component.
+    #[track_caller]
+    pub fn remove_component<T: Component>(&mut self, entity: Entity) {
+        self.assert_component_context::<T>("remove");
+        assert!(
+            self.entity_exists(entity),
+            "failed to find the entity while removing the `{}` component",
+            type_name::<T>()
+        );
+        self.queue_remove_component::<T>(entity);
+    }
+
+    /// Removes `T` from `entity`, returning `false` if the entity does not exist.
+    #[track_caller]
+    pub fn try_remove_component<T: Component>(&mut self, entity: Entity) -> bool {
+        self.assert_component_context::<T>("remove");
+        if !self.entity_exists(entity) {
+            return false;
+        }
+        self.queue_remove_component::<T>(entity);
+        true
+    }
+
+    #[track_caller]
+    fn assert_component_context<T: Component>(&self, operation: &str) {
+        if self.is_forbidden_component::<T>() {
+            panic!(
+                "can not {operation} `{}` component by context",
+                type_name::<T>()
+            );
+        }
+    }
+
+    fn queue_insert_component<T: Component>(&mut self, entity: Entity, value: T) {
+        unsafe {
+            self.commands
+                .as_mut_unchecked()
+                .entity(entity)
+                .insert(value);
+        }
+    }
+
+    fn queue_remove_component<T: Component>(&mut self, entity: Entity) {
+        unsafe {
+            self.commands
+                .as_mut_unchecked()
+                .entity(entity)
+                .remove::<T>();
+        }
+    }
+
     #[track_caller]
     pub fn set_component<T: Component<Mutability = Mutable>>(
         &mut self,
