@@ -163,6 +163,22 @@ impl<T: 'static> SignalHandle<T> {
     {
         ctx.set_if_neq(self.get_entity(), function);
     }
+
+    /// Mutates the signal value directly through the world.
+    ///
+    /// Returns `false` when the handle is unbound or the signal entity no
+    /// longer exists.
+    #[track_caller]
+    pub fn try_set_world(&self, world: &mut World, function: impl FnOnce(&mut T)) -> bool {
+        let Some(entity) = self.try_get_entity() else {
+            return false;
+        };
+        let Some(mut signal) = world.get_mut::<Signal>(entity) else {
+            return false;
+        };
+        function(signal.get_mut::<T>());
+        true
+    }
 }
 
 impl<T: 'static> ReactiveValue<T> for SignalHandle<T> {

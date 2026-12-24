@@ -29,6 +29,8 @@ use leimi_reactivity::{
 };
 
 type Declaration = Box<dyn FnOnce(&mut World, Entity) + Send + 'static>;
+mod source;
+pub use source::{component_signal, resource_signal};
 type Cleanup = Box<dyn FnOnce(&mut World) + Send + 'static>;
 
 /// Runs cleanup callbacks when the view owner is despawned.
@@ -215,6 +217,7 @@ pub struct ComposePlugin;
 impl Plugin for ComposePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<ScopedSystemDrivers>();
+        source::configure(app);
 
         #[cfg(feature = "schedule-first")]
         add_scoped_system_driver(app, bevy_app::First);

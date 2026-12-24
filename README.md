@@ -163,6 +163,77 @@ fn window_panel() -> impl View {
 
 完整示例见 `examples/use_window_size.rs`。
 
+## ECS 状态响应式
+
+组件和资源本身不是 signal。把 ECS 状态接入响应式系统有三种方式：
+
+### 1. view 内声明内部 system
+
+hook 自己声明一个 system，每帧读取组件或资源并写入 signal。实现简单，但每个 view 实例都会注册一个 system。
+
+```rust
+fn use_hovered(target: EntityHandle) -> ReadSignalHandle<bool> {
+    let hovered = signal(false);
+    let writer = hovered.clone();
+
+    system(Update, move |components: Query<&Hovered>, mut signals: SignalQuery| {
+        let value = target
+            .try_get_entity()
+            .and_then(|entity| components.get(entity).ok())
+            .is_some_and(Hovered::get);
+        signals.set_if_neq(&writer, |slot| *slot = value);
+    });
+
+    hovered.read()
+}
+```
+
+`Update` 这类标准 schedule 需要启用对应 feature，或用 `add_scoped_system_driver` 手动安装 driver。
+
+### 2. use 层的共享类型化 system
+
+由 use 插件注册一个静态 system，通过 registry 汇总所有 hook 实例，并使用 `Changed<Hovered>` 等 Query 过滤，只处理发生变化的实体。所有实例共用一个 system，效率更高，但需要为每种组件写专门的同步逻辑。
+
+```rust
+fn sync_hovered(
+    changed: Query<(Entity, &Hovered), Changed<Hovered>>,
+    subscriptions: Res<HoveredSubscriptions>,
+    mut signals: SignalQuery,
+) {
+    for (entity, hovered) in &changed {
+        if let Some(handles) = subscriptions.by_entity.get(&entity) {
+            for handle in handles {
+                signals.set_if_neq(handle, |slot| *slot = hovered.get());
+            }
+        }
+    }
+}
+```
+
+### 3. 通用 ECS source
+
+`component_signal` / `resource_signal` 通过共享 driver 检查 tick 和 presence，hook 只需要提供 selector。最通用，不需要为每个组件写 system；代价是 driver 会轮询所有注册的 source。
+
+```rust
+fn hover_button() -> impl View {
+    view! {
+        let hovered = component_signal(button.clone(), |value: Option<&Hovered>| {
+            value.is_some_and(Hovered::get)
+        });
+
+        bsn! {
+            #button
+            Button
+            Hovered(false)
+            Text("Hover me")
+            // 用 memo + bind 根据 hovered 更新样式
+        }
+    }
+}
+```
+
+完整的 `component_signal` 示例见 `examples/hover.rs`。
+
 ## view! 和 bsn! 结合
 
 - `#text` 会在 view 里生成同名 `text`，用于获取 bsn entity
