@@ -1,4 +1,5 @@
 mod bind;
+mod boundary;
 mod component;
 mod condition;
 mod list;
@@ -6,6 +7,7 @@ mod node;
 mod view;
 
 pub use bind::*;
+pub use boundary::*;
 pub use component::*;
 pub use condition::*;
 pub use list::*;

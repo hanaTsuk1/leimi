@@ -738,7 +738,7 @@ fn reconcile_conditional_slot(
         entity
     } else {
         let entity = world.spawn_empty().id();
-        if let Some(parent) = parent {
+        let parent_cleans_root = if let Some(parent) = parent {
             if world.get_entity(parent).is_err() {
                 return Err("conditional parent was despawned".into());
             }
@@ -747,10 +747,15 @@ fn reconcile_conditional_slot(
                 .map(|children| start_index.min(children.len()))
                 .unwrap_or(0);
             world.entity_mut(parent).insert_children(index, &[entity]);
+            is_within_owner(world, parent, owner)
         } else {
-            // A parentless conditional item is a top-level scene-list root. `owner`
-            // is the hidden owner of the whole list, so it cannot be the branch root;
-            // give the new root the same ownership relation as the original roots.
+            false
+        };
+        // A parent inside the owner's subtree will be removed with the owner.
+        // For a conditional slot in a child scene-list view the parent is
+        // outside that subtree, so the new root needs an explicit ownership
+        // link to die with the slot owner when an outer boundary unmounts it.
+        if !parent_cleans_root {
             link_root_to_owner(world, owner, entity);
         }
         entity
@@ -766,6 +771,18 @@ fn reconcile_conditional_slot(
 
 pub(crate) fn link_root_to_owner(world: &mut World, owner: Entity, root: Entity) {
     world.entity_mut(root).insert(ViewRootOf(owner));
+}
+
+fn is_within_owner(world: &World, mut entity: Entity, owner: Entity) -> bool {
+    loop {
+        if entity == owner {
+            return true;
+        }
+        let Some(parent) = world.get::<ChildOf>(entity).map(ChildOf::parent) else {
+            return false;
+        };
+        entity = parent;
+    }
 }
 
 /// Runs runtime view lifecycle reconciliation.

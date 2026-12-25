@@ -456,13 +456,13 @@ fn rewrite_dsl_statement(
                 }
                 return Ok(());
             };
-            if method != "signal" && method != "memo" {
+            if method != "signal" && method != "memo" && method != "async_memo" {
                 if let Some(name) = local_name {
                     remove_handle(handles_in_scope, &name);
                 }
                 return Ok(());
             }
-            if method == "memo" {
+            if method == "memo" || method == "async_memo" {
                 let Expr::Call(call) = &mut *init.expr else {
                     return Ok(());
                 };
@@ -636,17 +636,37 @@ fn wrap_first_closure(
     let Some(first) = args.first_mut() else {
         return Ok(Vec::new());
     };
+    wrap_closure(first, handles_in_scope, local_names)
+}
 
+fn wrap_child_closures(
+    args: &mut Punctuated<Expr, Token![,]>,
+    handles_in_scope: &[Ident],
+    local_names: &[Ident],
+) -> syn::Result<()> {
+    for argument in args.iter_mut() {
+        if matches!(argument, Expr::Closure(_)) {
+            wrap_closure(argument, handles_in_scope, local_names)?;
+        }
+    }
+    Ok(())
+}
+
+fn wrap_closure(
+    expression: &mut Expr,
+    handles_in_scope: &[Ident],
+    local_names: &[Ident],
+) -> syn::Result<Vec<Ident>> {
     // Clone call arguments (handles and outer captures) inside the closure
     // before wrapping.
     // The closure receives its own clones below, so it stays callable multiple
     // times even when a handle is moved into a nested call.
     let mut cloner = CallArgCloner::new(handles_in_scope, local_names);
-    cloner.visit_expr_mut(first);
+    cloner.visit_expr_mut(expression);
 
-    let outer_captures = collect_value_outer_captures(first, local_names);
-    let used_handles = collect_used_handles(first, handles_in_scope, local_names);
-    let Expr::Closure(closure) = first else {
+    let outer_captures = collect_value_outer_captures(expression, local_names);
+    let used_handles = collect_used_handles(expression, handles_in_scope, local_names);
+    let Expr::Closure(closure) = expression else {
         return Ok(outer_captures);
     };
     let mut closure = closure.clone();
@@ -666,7 +686,7 @@ fn wrap_first_closure(
                 let #capture = #capture.clone();
             }
         });
-    *first = syn::parse2(quote! { { #(#binds)* #(#outer_binds)* #closure } })?;
+    *expression = syn::parse2(quote! { { #(#binds)* #(#outer_binds)* #closure } })?;
     Ok(outer_captures)
 }
 
@@ -795,7 +815,7 @@ fn dsl_call_method(expression: &Expr) -> Option<Ident> {
     }
     matches!(
         segment.ident.to_string().as_str(),
-        "signal" | "memo" | "effect"
+        "signal" | "memo" | "async_memo" | "effect"
     )
     .then(|| segment.ident.clone())
 }
@@ -1023,6 +1043,7 @@ fn rewrite_bsn_tokens(
                 } else {
                     let (path, mut args) = parse_child_call(&mut tokens, punct.span())?;
                     clone_handle_arguments(&mut args, handles_in_scope)?;
+                    wrap_child_closures(&mut args, handles_in_scope, local_names)?;
                     let outer_captures = collect_outer_captures_from_args(&args, local_names);
                     for capture in &outer_captures {
                         add_capture(context.captures, capture.clone());
@@ -1593,22 +1614,45 @@ fn clone_handle_arguments(
     handles: &[Ident],
 ) -> syn::Result<()> {
     for arg in args.iter_mut() {
-        let Expr::Path(path_expr) = arg else {
-            continue;
-        };
-        if !path_expr.attrs.is_empty()
-            || path_expr.qself.is_some()
-            || path_expr.path.leading_colon.is_some()
-            || path_expr.path.segments.len() != 1
-        {
-            continue;
+        clone_handle_paths(arg, handles)?;
+    }
+    Ok(())
+}
+
+fn clone_handle_paths(expression: &mut Expr, handles: &[Ident]) -> syn::Result<()> {
+    match expression {
+        Expr::Path(path_expr) => {
+            let Some(ident) = simple_ident_path(path_expr) else {
+                return Ok(());
+            };
+            if !contains_ident(handles, ident) {
+                return Ok(());
+            }
+            let ident = ident.clone();
+            *expression = syn::parse2(quote! { #ident.clone() })?;
         }
-        let segment = path_expr.path.segments.first().unwrap();
-        if !segment.arguments.is_empty() || !handles.iter().any(|handle| handle == &segment.ident) {
-            continue;
+        Expr::Tuple(tuple) => {
+            for element in &mut tuple.elems {
+                clone_handle_paths(element, handles)?;
+            }
         }
-        let ident = &segment.ident;
-        *arg = syn::parse2(quote! { #ident.clone() })?;
+        Expr::Paren(paren) => clone_handle_paths(&mut paren.expr, handles)?,
+        Expr::Array(array) => {
+            for element in &mut array.elems {
+                clone_handle_paths(element, handles)?;
+            }
+        }
+        Expr::Call(call) => {
+            for argument in &mut call.args {
+                clone_handle_paths(argument, handles)?;
+            }
+        }
+        Expr::MethodCall(call) => {
+            for argument in &mut call.args {
+                clone_handle_paths(argument, handles)?;
+            }
+        }
+        _ => {}
     }
     Ok(())
 }
