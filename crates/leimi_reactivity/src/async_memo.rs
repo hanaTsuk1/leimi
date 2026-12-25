@@ -10,7 +10,10 @@ use std::{
 
 use bevy_ecs::{component::Component, entity::Entity, resource::Resource, world::World};
 
-use crate::{EffectContext, ReadSignalHandle, Signal, SignalValue, WorldReactivityExt};
+use crate::{
+    EffectContext, ReadSignalHandle, Signal, SignalHandle, SignalQuery, SignalValue,
+    WorldReactivityExt,
+};
 
 /// A future spawned by the async memo runtime.
 pub type AsyncFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
@@ -145,6 +148,7 @@ impl<E> AsyncStatus<E> {
 pub struct AsyncHandle<T, E> {
     value: ReadSignalHandle<T>,
     status: ReadSignalHandle<AsyncStatus<E>>,
+    refresh: SignalHandle<u64>,
 }
 
 impl<T, E> AsyncHandle<T, E> {
@@ -153,6 +157,7 @@ impl<T, E> AsyncHandle<T, E> {
         Self {
             value: ReadSignalHandle::new(),
             status: ReadSignalHandle::new(),
+            refresh: SignalHandle::new(),
         }
     }
 
@@ -168,6 +173,14 @@ impl<T, E> AsyncHandle<T, E> {
     pub fn status(&self) -> ReadSignalHandle<AsyncStatus<E>> {
         self.status.clone()
     }
+
+    /// Returns the signal that forces the async memo to run again.
+    ///
+    /// Prefer [`refresh`] for imperative refreshes. This handle is exposed for
+    /// custom actions that need to bump the revision directly.
+    pub fn refresh_handle(&self) -> SignalHandle<u64> {
+        self.refresh.clone()
+    }
 }
 
 impl<T, E> Clone for AsyncHandle<T, E> {
@@ -175,6 +188,7 @@ impl<T, E> Clone for AsyncHandle<T, E> {
         Self {
             value: self.value.clone(),
             status: self.status.clone(),
+            refresh: self.refresh.clone(),
         }
     }
 }
@@ -183,6 +197,15 @@ impl<T, E> Default for AsyncHandle<T, E> {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Forces an async memo to run again without changing its inputs.
+///
+/// The previous value is kept while the new request is pending.
+pub fn refresh<T, E>(handle: &AsyncHandle<T, E>, signals: &mut SignalQuery) {
+    signals.set(&handle.refresh, |revision| {
+        *revision = revision.wrapping_add(1)
+    });
 }
 
 trait AsyncMemoRunner: Send + Sync {
@@ -200,6 +223,7 @@ trait AsyncMemoRunner: Send + Sync {
 struct FunctionAsyncMemo<F, Fut, T, E> {
     function: F,
     value: ReadSignalHandle<T>,
+    refresh: SignalHandle<u64>,
     owner: Entity,
     marker: PhantomData<fn() -> (Fut, E)>,
 }
@@ -218,6 +242,7 @@ where
         memo: Entity,
         generation: u64,
     ) -> Box<dyn AsyncTaskHandle> {
+        let _ = ctx.get::<u64>(self.refresh.get_entity());
         let future = (self.function)(ctx);
         let value = self.value.clone();
         let owner = self.owner;
@@ -261,7 +286,12 @@ pub(crate) struct AsyncMemo {
 }
 
 impl AsyncMemo {
-    pub(crate) fn new<T, E, F, Fut>(function: F, value: ReadSignalHandle<T>, owner: Entity) -> Self
+    pub(crate) fn new<T, E, F, Fut>(
+        function: F,
+        value: ReadSignalHandle<T>,
+        refresh: SignalHandle<u64>,
+        owner: Entity,
+    ) -> Self
     where
         F: FnMut(EffectContext) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<T, E>> + Send + 'static,
@@ -272,6 +302,7 @@ impl AsyncMemo {
             runner: Box::new(FunctionAsyncMemo::<F, Fut, T, E> {
                 function,
                 value,
+                refresh,
                 owner,
                 marker: PhantomData,
             }),
@@ -465,6 +496,7 @@ mod tests {
             let input = world.spawn_signal(2u32, owner).id();
             let value = ReadSignalHandle::<u32>::new();
             let status = ReadSignalHandle::<AsyncStatus<&'static str>>::new();
+            let refresh = SignalHandle::<u64>::new();
             let input_handle = ReadSignalHandle::<u32>::from_entity(input);
             let runs = runs.clone();
             let gate = gate.clone();
@@ -487,6 +519,7 @@ mod tests {
                         }
                     },
                     value.clone(),
+                    refresh,
                     owner,
                 )
                 .id();
@@ -545,6 +578,7 @@ mod tests {
             let owner = world.spawn_owner().id();
             let value = ReadSignalHandle::<u32>::new();
             let status = ReadSignalHandle::<AsyncStatus<()>>::new();
+            let refresh = SignalHandle::<u64>::new();
             let runs = runs.clone();
             let gate = gate.clone();
             let memo = world
@@ -565,6 +599,7 @@ mod tests {
                         }
                     },
                     value.clone(),
+                    refresh,
                     owner,
                 )
                 .id();
@@ -602,6 +637,7 @@ mod tests {
             let input = world.spawn_signal(1u32, owner).id();
             let value = ReadSignalHandle::<u32>::new();
             let status = ReadSignalHandle::<AsyncStatus<&'static str>>::new();
+            let refresh = SignalHandle::<u64>::new();
             let input_handle = ReadSignalHandle::<u32>::from_entity(input);
             let runs = runs.clone();
             let memo = world
@@ -612,6 +648,7 @@ mod tests {
                         async move { if run == 1 { Err("boom") } else { Ok(current) } }
                     },
                     value.clone(),
+                    refresh,
                     owner,
                 )
                 .id();
@@ -659,6 +696,7 @@ mod tests {
             let owner = world.spawn_owner().id();
             let input = world.spawn_signal(0u32, owner).id();
             let value = ReadSignalHandle::<u32>::new();
+            let refresh = SignalHandle::<u64>::new();
             let input_handle = ReadSignalHandle::<u32>::from_entity(input);
             world.spawn_async_memo(
                 move |ctx| {
@@ -666,6 +704,7 @@ mod tests {
                     std::future::pending::<Result<u32, ()>>()
                 },
                 value,
+                refresh,
                 owner,
             );
             (owner, input)

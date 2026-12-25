@@ -18,7 +18,8 @@ use leimi_reactivity::{
     ReadSignalHandle, SignalHandle,
 };
 use leimi_view::{
-    View, ViewInstance, ViewPlugin, async_memo, bind, errored, loading, memo, signal, view,
+    Operation, Operations, View, ViewInstance, ViewPlugin, async_memo, bind, errored, loading,
+    memo, signal, view,
 };
 
 #[derive(Component, Default, Clone, Debug, PartialEq)]
@@ -151,7 +152,10 @@ fn multi_content_view(values: (ReadSignalHandle<u32>, ReadSignalHandle<u32>)) ->
     }
 }
 
-fn error_view(status: ReadSignalHandle<AsyncStatus<&'static str>>) -> impl View {
+fn error_view(
+    status: ReadSignalHandle<AsyncStatus<&'static str>>,
+    _reset: Operation<()>,
+) -> impl View {
     view! {
         let text = memo(move |ctx| match status.get(&ctx) {
             AsyncStatus::Failed { error, .. } => format!("error:{error}"),
@@ -281,6 +285,43 @@ fn error_handling_view(
                 >errored(
                     value,
                     error_view,
+                    |value| loading(value, fallback_view, content_view),
+                )
+            ]
+        }
+    }
+}
+
+fn reset_handling_view(
+    fail: Arc<AtomicBool>,
+    handles: Arc<Mutex<Vec<SignalHandle<u32>>>>,
+    reset_slot: Arc<Mutex<Option<Operation<()>>>>,
+) -> impl View {
+    view! {
+        let input = signal(1u32);
+        handles.lock().unwrap().push(input.clone());
+        let task_fail = fail.clone();
+        let value = async_memo(move |ctx| {
+            let current = *input.get(&ctx);
+            let fail = task_fail.clone();
+            async move {
+                if fail.load(Ordering::SeqCst) {
+                    Err("boom")
+                } else {
+                    Ok(current * 2)
+                }
+            }
+        });
+
+        bsn! {
+            #root
+            Children [
+                >errored(
+                    value,
+                    |status, reset| {
+                        reset_slot.lock().unwrap().replace(reset.clone());
+                        error_view(status, reset)
+                    },
                     |value| loading(value, fallback_view, content_view),
                 )
             ]
@@ -422,6 +463,54 @@ fn errored_replaces_content_and_recovers_after_error_clears() {
     settle(&mut app);
     settle(&mut app);
     assert_eq!(labels(app.world_mut()), ["content:10"]);
+
+    app.world_mut().entity_mut(owner).despawn();
+    settle(&mut app);
+    assert!(labels(app.world_mut()).is_empty());
+}
+
+#[test]
+fn errored_reset_retries_failed_sources_with_the_same_inputs() {
+    let (mut app, spawner) = setup_app();
+    let fail = Arc::new(AtomicBool::new(false));
+    let handles = Arc::new(Mutex::new(Vec::new()));
+    let reset_slot = Arc::new(Mutex::new(None));
+    let owner = spawn_view(
+        &mut app,
+        reset_handling_view(fail.clone(), handles.clone(), reset_slot.clone()),
+    );
+
+    settle(&mut app);
+    spawner.run_ready();
+    settle(&mut app);
+    assert_eq!(labels(app.world_mut()), ["content:2"]);
+
+    let input = handles.lock().unwrap()[0].clone();
+    fail.store(true, Ordering::SeqCst);
+    assert!(input.try_set_world(app.world_mut(), |value| *value = 4));
+    settle(&mut app);
+    spawner.run_ready();
+    settle(&mut app);
+    assert_eq!(labels(app.world_mut()), ["error:boom"]);
+
+    let reset = reset_slot
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the error fallback should receive a reset operation");
+    fail.store(false, Ordering::SeqCst);
+    app.world_mut()
+        .run_system_once(move |mut operations: Operations| {
+            operations.send(&reset, ());
+        })
+        .unwrap();
+
+    app.update();
+    assert_eq!(spawner.pending(), 1);
+    spawner.run_ready();
+    settle(&mut app);
+
+    assert_eq!(labels(app.world_mut()), ["content:8"]);
 
     app.world_mut().entity_mut(owner).despawn();
     settle(&mut app);

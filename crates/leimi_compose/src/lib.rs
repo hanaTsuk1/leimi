@@ -287,8 +287,9 @@ impl ComposeBuilder {
         let handle = AsyncHandle::new();
         let value = handle.value();
         let status = handle.status();
+        let refresh = handle.refresh_handle();
         self.state.push(Box::new(move |world, owner| {
-            let entity = world.spawn_async_memo(function, value, owner).id();
+            let entity = world.spawn_async_memo(function, value, refresh, owner).id();
             status.bind(entity);
         }));
         handle
@@ -591,12 +592,19 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::task::{Context, Poll, Waker};
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        task::{Context, Poll, Waker},
+    };
 
     use bevy_app::App;
+    use bevy_ecs::system::RunSystemOnce;
     use leimi_reactivity::{
         AsyncFuture, AsyncHandle, AsyncRuntime, AsyncSpawner, AsyncStatus, AsyncTaskHandle,
-        ReactivityPlugin, WorldReactivityExt,
+        ReactivityPlugin, SignalQuery, WorldReactivityExt, refresh,
     };
 
     use super::*;
@@ -624,11 +632,15 @@ mod tests {
         let mut app = App::new();
         app.add_plugins(ReactivityPlugin);
         app.insert_resource(AsyncRuntime::with_spawner(ImmediateSpawner));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let task_runs = runs.clone();
 
         let (handle, mut builder) = {
             let guard = enter();
-            let handle: AsyncHandle<u32, &'static str> =
-                async_memo(|_ctx| async { Ok::<u32, &'static str>(7) });
+            let handle: AsyncHandle<u32, &'static str> = async_memo(move |_ctx| {
+                task_runs.fetch_add(1, Ordering::SeqCst);
+                async { Ok::<u32, &'static str>(7) }
+            });
             let builder = take();
             drop(guard);
             (handle, builder)
@@ -643,6 +655,27 @@ mod tests {
         app.update();
 
         assert_eq!(value.peek(app.world()), Some(&7));
+        assert!(matches!(
+            status.peek(app.world()).unwrap(),
+            AsyncStatus::Ready
+        ));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+        let refresh_handle = handle.clone();
+        app.world_mut()
+            .run_system_once(move |mut signals: SignalQuery| {
+                refresh(&refresh_handle, &mut signals);
+            })
+            .unwrap();
+
+        app.update();
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        assert!(matches!(
+            status.peek(app.world()).unwrap(),
+            AsyncStatus::Pending { has_value: true }
+        ));
+
+        app.update();
         assert!(matches!(
             status.peek(app.world()).unwrap(),
             AsyncStatus::Ready

@@ -24,7 +24,7 @@ pub use handle::*;
 
 mod async_memo;
 pub use async_memo::{
-    AsyncFuture, AsyncHandle, AsyncRuntime, AsyncSpawner, AsyncStatus, AsyncTaskHandle,
+    AsyncFuture, AsyncHandle, AsyncRuntime, AsyncSpawner, AsyncStatus, AsyncTaskHandle, refresh,
 };
 pub(crate) use async_memo::{AsyncMemo, apply_async_completions};
 
@@ -582,6 +582,7 @@ pub trait WorldReactivityExt {
         &mut self,
         function: F,
         value: ReadSignalHandle<T>,
+        refresh: SignalHandle<u64>,
         owner: Entity,
     ) -> EntityWorldMut<'_>
     where
@@ -630,6 +631,7 @@ impl WorldReactivityExt for World {
         &mut self,
         function: F,
         value: ReadSignalHandle<T>,
+        refresh: SignalHandle<u64>,
         owner: Entity,
     ) -> EntityWorldMut<'_>
     where
@@ -638,10 +640,13 @@ impl WorldReactivityExt for World {
         F: FnMut(EffectContext) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<T, E>> + Send + 'static,
     {
+        let refresh_entity = self.spawn_signal(0u64, owner).id();
+        refresh.bind(refresh_entity);
+
         let entity = self.resource_scope(|world, mut memo_order: Mut<MemoOrder>| {
             let entity = world
                 .spawn((
-                    AsyncMemo::new(function, value, owner),
+                    AsyncMemo::new(function, value, refresh, owner),
                     Signal(Box::new(AsyncStatus::<E>::Pending { has_value: false })),
                 ))
                 .id();

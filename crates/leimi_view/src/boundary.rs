@@ -1,8 +1,11 @@
 use std::sync::Arc;
 
+use bevy_ecs::system::In;
 use bevy_scene::{bsn, bsn_list};
-use leimi_compose::memo;
-use leimi_reactivity::{AsyncHandle, AsyncStatus, EffectContext, ReadSignalHandle};
+use leimi_compose::{Operation, memo, operation};
+use leimi_reactivity::{
+    AsyncHandle, AsyncStatus, EffectContext, ReadSignalHandle, SignalQuery, refresh,
+};
 use variadics_please::all_tuples;
 
 use crate::view::{SubViewCondition, SubViewIndex, View, ViewDef, conditional, subview};
@@ -32,6 +35,9 @@ pub trait AsyncSources: Clone + Send + Sync + 'static {
 
     /// Returns the status handle or tuple of status handles.
     fn statuses(&self) -> Self::Statuses;
+
+    /// Forces each failed source to run again.
+    fn refresh_failed(&self, signals: &mut SignalQuery);
 }
 
 impl<T: 'static, E: 'static> AsyncSources for AsyncHandle<T, E> {
@@ -52,6 +58,12 @@ impl<T: 'static, E: 'static> AsyncSources for AsyncHandle<T, E> {
 
     fn statuses(&self) -> Self::Statuses {
         self.status()
+    }
+
+    fn refresh_failed(&self, signals: &mut SignalQuery) {
+        if signals.get(&self.status()).is_failed() {
+            refresh(self, signals);
+        }
     }
 }
 
@@ -82,6 +94,11 @@ macro_rules! impl_async_sources {
             fn statuses(&self) -> Self::Statuses {
                 let ($($s,)*) = self;
                 ($($s.statuses(),)*)
+            }
+
+            fn refresh_failed(&self, signals: &mut SignalQuery) {
+                let ($($s,)*) = self;
+                $($s.refresh_failed(signals);)*
             }
         }
     };
@@ -141,12 +158,13 @@ where
 ///
 /// This boundary does not wait for values. Its content receives the sources so
 /// that it can, for example, wrap them in [`loading`]. The fallback receives
-/// each source's status handle and can read the error from it.
+/// each source's status handle and a reset operation that retries the failed
+/// sources.
 ///
 pub fn errored<S, F, C, VF, VC>(sources: S, fallback: F, content: C) -> impl View
 where
     S: AsyncSources,
-    F: Fn(S::Statuses) -> VF + Send + Sync + 'static,
+    F: Fn(S::Statuses, Operation<()>) -> VF + Send + Sync + 'static,
     C: Fn(S) -> VC + Send + Sync + 'static,
     VF: View,
     VC: View,
@@ -165,6 +183,10 @@ where
         });
 
         let statuses = sources.statuses();
+        let reset_sources = sources.clone();
+        let reset: Operation<()> = operation(move |_: In<()>, mut signals: SignalQuery| {
+            reset_sources.refresh_failed(&mut signals);
+        });
         let content_branch = child_view({
             let content = content.clone();
             let sources = sources.clone();
@@ -173,7 +195,8 @@ where
         let fallback_branch = child_view({
             let fallback = fallback.clone();
             let statuses = statuses.clone();
-            move || fallback(statuses.clone())
+            let reset = reset.clone();
+            move || fallback(statuses.clone(), reset.clone())
         });
 
         let marker = conditional(condition, vec![content_branch, fallback_branch]);
