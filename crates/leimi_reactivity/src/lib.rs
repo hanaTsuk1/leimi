@@ -437,7 +437,15 @@ fn apply_memo(world: &mut World, system_state: &mut SystemState<ApplyMemoParams>
             };
 
             if changed {
-                commands.entity(entity).remove::<EffectDependency>();
+                // Replace the previous dependency set with an empty one before
+                // running. Signal reads during the run add their own entries.
+                // Keeping the component present is what distinguishes "ran with
+                // no dependencies" from "has not run yet": an absent record
+                // means the first run still has to happen, while an empty record
+                // means there is nothing that can trigger another run.
+                commands
+                    .entity(entity)
+                    .insert(EffectDependency(EntityHashSet::default()));
 
                 let ctx = EffectContext {
                     signals: signals.reborrow(),
@@ -490,7 +498,11 @@ fn apply_effect(world: &mut World, system_state: &mut SystemState<ApplyEffectPar
             };
 
             if changed {
-                commands.entity(entity).remove::<EffectDependency>();
+                // See `apply_memo`: an empty dependency record records that the
+                // computation ran even though it read no signals.
+                commands
+                    .entity(entity)
+                    .insert(EffectDependency(EntityHashSet::default()));
 
                 let ctx = EffectContext {
                     signals: signals.reborrow(),
@@ -715,6 +727,60 @@ mod tests {
         let world = app.world_mut();
         let effect_dependency = world.entity(memo).get::<EffectDependency>().unwrap();
         assert_eq!(effect_dependency.0.len(), 1);
+    }
+
+    #[derive(Resource, Default)]
+    struct NoDependencyRuns {
+        memos: AtomicUsize,
+        effects: AtomicUsize,
+    }
+
+    #[test]
+    fn computations_without_dependencies_run_once() {
+        let mut app = App::new();
+        app.add_plugins(ReactivityPlugin)
+            .init_resource::<NoDependencyRuns>();
+
+        let memo = {
+            let world = app.world_mut();
+            let owner = world.spawn_owner().id();
+            let memo = world
+                .spawn_memo(
+                    move |ctx| {
+                        ctx.resource::<NoDependencyRuns>()
+                            .memos
+                            .fetch_add(1, Ordering::SeqCst);
+                        1u32.into_signal()
+                    },
+                    owner,
+                )
+                .id();
+            world.spawn_effect(
+                move |ctx| {
+                    ctx.resource::<NoDependencyRuns>()
+                        .effects
+                        .fetch_add(1, Ordering::SeqCst);
+                },
+                owner,
+            );
+            memo
+        };
+
+        for _ in 0..3 {
+            app.update();
+        }
+
+        let runs = app.world().resource::<NoDependencyRuns>();
+        assert_eq!(runs.memos.load(Ordering::SeqCst), 1);
+        assert_eq!(runs.effects.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            app.world()
+                .entity(memo)
+                .get::<Signal>()
+                .unwrap()
+                .try_get::<u32>(),
+            Some(&1)
+        );
     }
 
     #[derive(Resource, Default)]
