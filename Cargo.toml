@@ -20,5 +20,6 @@ leimi_reactivity = { path = "crates/leimi_reactivity"}
 leimi_view = { path = "crates/leimi_view" }
 
 [dev-dependencies]
+async-channel = "2.5.0"
 bevy = { version = "0.20.1", default-features = false, features = ["ui"] }
 leimi_use = { path = "crates/leimi_use", features = ["use_hover", "use_window_size"] }
