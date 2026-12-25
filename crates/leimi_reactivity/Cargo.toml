@@ -6,3 +6,4 @@ edition = "2024"
 [dependencies]
 bevy_ecs = "0.20.1"
 bevy_app = "0.20.1"
+bevy_tasks = "0.20.1"

@@ -8,6 +8,7 @@
 use std::{
     cell::RefCell,
     collections::HashSet,
+    future::Future,
     marker::PhantomData,
     sync::{Arc, Mutex},
 };
@@ -24,8 +25,8 @@ use bevy_ecs::{
     world::{DeferredWorld, World},
 };
 use leimi_reactivity::{
-    EffectContext, EntityHandle, IntoSignal, ReadSignalHandle, SignalHandle, SignalValue,
-    WorldReactivityExt,
+    AsyncHandle, EffectContext, EntityHandle, IntoSignal, ReadSignalHandle, SignalHandle,
+    SignalValue, WorldReactivityExt,
 };
 
 type Declaration = Box<dyn FnOnce(&mut World, Entity) + Send + 'static>;
@@ -276,6 +277,23 @@ impl ComposeBuilder {
         handle
     }
 
+    pub fn async_memo<T, E, F, Fut>(&mut self, function: F) -> AsyncHandle<T, E>
+    where
+        T: SignalValue,
+        E: SignalValue,
+        F: FnMut(EffectContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<T, E>> + Send + 'static,
+    {
+        let handle = AsyncHandle::new();
+        let value = handle.value();
+        let status = handle.status();
+        self.state.push(Box::new(move |world, owner| {
+            let entity = world.spawn_async_memo(function, value, owner).id();
+            status.bind(entity);
+        }));
+        handle
+    }
+
     pub fn effect<F>(&mut self, function: F)
     where
         F: FnMut(EffectContext) + Send + Sync + 'static,
@@ -482,6 +500,21 @@ where
     with_current_builder(|builder| builder.memo(function))
 }
 
+/// Declares an async memo.
+///
+/// The closure reads reactive dependencies synchronously and returns a future.
+/// The future must only own data captured before it is returned.
+/// Must be called while a declaration context is active.
+pub fn async_memo<T, E, F, Fut>(function: F) -> AsyncHandle<T, E>
+where
+    T: SignalValue,
+    E: SignalValue,
+    F: FnMut(EffectContext) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<T, E>> + Send + 'static,
+{
+    with_current_builder(|builder| builder.async_memo(function))
+}
+
 /// Declares an effect.
 ///
 /// Must be called while a declaration context is active.
@@ -554,4 +587,65 @@ where
     S: IntoEntityObserver<M> + 'static,
 {
     with_current_builder(|builder| builder.observer_on(target, observer));
+}
+
+#[cfg(test)]
+mod tests {
+    use std::task::{Context, Poll, Waker};
+
+    use bevy_app::App;
+    use leimi_reactivity::{
+        AsyncFuture, AsyncHandle, AsyncRuntime, AsyncSpawner, AsyncStatus, AsyncTaskHandle,
+        ReactivityPlugin, WorldReactivityExt,
+    };
+
+    use super::*;
+
+    struct ImmediateSpawner;
+
+    struct ImmediateHandle;
+
+    impl AsyncTaskHandle for ImmediateHandle {}
+
+    impl AsyncSpawner for ImmediateSpawner {
+        fn spawn(&self, mut future: AsyncFuture) -> Box<dyn AsyncTaskHandle> {
+            let waker = Waker::noop();
+            let mut context = Context::from_waker(waker);
+            match future.as_mut().poll(&mut context) {
+                Poll::Ready(()) => {}
+                Poll::Pending => panic!("immediate spawner only supports ready futures"),
+            }
+            Box::new(ImmediateHandle)
+        }
+    }
+
+    #[test]
+    fn async_memo_declaration_binds_value_and_status_handles() {
+        let mut app = App::new();
+        app.add_plugins(ReactivityPlugin);
+        app.insert_resource(AsyncRuntime::with_spawner(ImmediateSpawner));
+
+        let (handle, mut builder) = {
+            let guard = enter();
+            let handle: AsyncHandle<u32, &'static str> =
+                async_memo(|_ctx| async { Ok::<u32, &'static str>(7) });
+            let builder = take();
+            drop(guard);
+            (handle, builder)
+        };
+
+        let value = handle.value();
+        let status = handle.status();
+        let owner = app.world_mut().spawn_owner().id();
+        builder.materialize_state(app.world_mut(), owner);
+
+        app.update();
+        app.update();
+
+        assert_eq!(value.peek(app.world()), Some(&7));
+        assert!(matches!(
+            status.peek(app.world()).unwrap(),
+            AsyncStatus::Ready
+        ));
+    }
 }

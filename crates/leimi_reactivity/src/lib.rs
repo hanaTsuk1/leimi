@@ -1,6 +1,7 @@
 use std::{
     any::{Any, TypeId, type_name},
     cell::UnsafeCell,
+    future::Future,
     ops::{Deref, DerefMut},
 };
 
@@ -20,6 +21,12 @@ use bevy_ecs::{
 mod handle;
 
 pub use handle::*;
+
+mod async_memo;
+pub use async_memo::{
+    AsyncFuture, AsyncHandle, AsyncRuntime, AsyncSpawner, AsyncStatus, AsyncTaskHandle,
+};
+pub(crate) use async_memo::{AsyncMemo, apply_async_completions};
 
 pub trait SignalValue: Any + Send + Sync {}
 
@@ -395,12 +402,14 @@ impl<'qw, 'qs, 'cw, 'cs, 'a> EffectContext<'qw, 'qs, 'cw, 'cs, 'a> {
         let target_type_id = TypeId::of::<T>();
         let signal_type_id = TypeId::of::<Signal>();
         let memo_type_id = TypeId::of::<Memo>();
+        let async_memo_type_id = TypeId::of::<AsyncMemo>();
         let effect_type_id = TypeId::of::<Effect>();
         let effect_dependency_type_id = TypeId::of::<EffectDependency>();
         let memo_order_type_id = TypeId::of::<MemoOrder>();
         [
             signal_type_id,
             memo_type_id,
+            async_memo_type_id,
             effect_type_id,
             effect_dependency_type_id,
             memo_order_type_id,
@@ -411,7 +420,9 @@ impl<'qw, 'qs, 'cw, 'cs, 'a> EffectContext<'qw, 'qs, 'cw, 'cs, 'a> {
 
 type ApplyMemoParams = (
     Res<'static, MemoOrder>,
-    Query<'static, 'static, (Entity, &'static mut Memo, Option<&'static EffectDependency>)>,
+    Res<'static, AsyncRuntime>,
+    Query<'static, 'static, (&'static mut Memo, Option<&'static EffectDependency>)>,
+    Query<'static, 'static, (&'static mut AsyncMemo, Option<&'static EffectDependency>)>,
     Query<'static, 'static, &'static mut Signal>,
     Commands<'static, 'static>,
 );
@@ -419,45 +430,78 @@ type ApplyMemoParams = (
 fn apply_memo(world: &mut World, system_state: &mut SystemState<ApplyMemoParams>) {
     {
         let unsafe_world = world.as_unsafe_world_cell();
-        let (memo_order, mut memos, mut signals, mut commands) =
+        let (memo_order, runtime, mut memos, mut async_memos, mut signals, mut commands) =
             unsafe { system_state.get_unchecked(unsafe_world).unwrap() };
 
-        let mut order_memos = memos.iter_many_mut(&memo_order.0).matched();
-
-        while let Some((entity, mut memo, effect_dependency)) = order_memos.fetch_next() {
-            let changed = if let Some(effect_dependency) = effect_dependency {
-                effect_dependency.0.iter().any(|&entity| {
-                    signals
-                        .get_mut(entity)
-                        .expect("failed to find signal associated with memo")
-                        .is_changed()
-                })
-            } else {
-                true
-            };
-
-            if changed {
-                // Replace the previous dependency set with an empty one before
-                // running. Signal reads during the run add their own entries.
-                // Keeping the component present is what distinguishes "ran with
-                // no dependencies" from "has not run yet": an absent record
-                // means the first run still has to happen, while an empty record
-                // means there is nothing that can trigger another run.
-                commands
-                    .entity(entity)
-                    .insert(EffectDependency(EntityHashSet::default()));
-
-                let ctx = EffectContext {
-                    signals: signals.reborrow(),
-                    entity,
-                    commands: UnsafeCell::new(&mut commands),
-                    unsafe_world,
+        for &entity in &memo_order.0 {
+            if let Ok((mut memo, effect_dependency)) = memos.get_mut(entity) {
+                let changed = if let Some(effect_dependency) = effect_dependency {
+                    effect_dependency.0.iter().any(|&entity| {
+                        signals
+                            .get_mut(entity)
+                            .expect("failed to find signal associated with memo")
+                            .is_changed()
+                    })
+                } else {
+                    true
                 };
 
-                let value = memo.run(ctx);
+                if changed {
+                    // Replace the previous dependency set with an empty one before
+                    // running. Signal reads during the run add their own entries.
+                    // Keeping the component present is what distinguishes "ran with
+                    // no dependencies" from "has not run yet": an absent record
+                    // means the first run still has to happen, while an empty record
+                    // means there is nothing that can trigger another run.
+                    commands
+                        .entity(entity)
+                        .insert(EffectDependency(EntityHashSet::default()));
 
-                if let Ok(mut signal) = signals.get_mut(entity) {
-                    *signal = value;
+                    let ctx = EffectContext {
+                        signals: signals.reborrow(),
+                        entity,
+                        commands: UnsafeCell::new(&mut commands),
+                        unsafe_world,
+                    };
+
+                    let value = memo.run(ctx);
+
+                    if let Ok(mut signal) = signals.get_mut(entity) {
+                        *signal = value;
+                    }
+                }
+            } else if let Ok((mut async_memo, effect_dependency)) = async_memos.get_mut(entity) {
+                let changed = if let Some(effect_dependency) = effect_dependency {
+                    effect_dependency.0.iter().any(|&entity| {
+                        signals
+                            .get_mut(entity)
+                            .expect("failed to find signal associated with async memo")
+                            .is_changed()
+                    })
+                } else {
+                    true
+                };
+
+                if changed {
+                    commands
+                        .entity(entity)
+                        .insert(EffectDependency(EntityHashSet::default()));
+
+                    {
+                        let mut status = signals
+                            .get_mut(entity)
+                            .expect("failed to find status signal associated with async memo");
+                        async_memo.begin_rerun(&mut status);
+                    }
+
+                    let ctx = EffectContext {
+                        signals: signals.reborrow(),
+                        entity,
+                        commands: UnsafeCell::new(&mut commands),
+                        unsafe_world,
+                    };
+
+                    async_memo.start(ctx, &runtime, entity);
                 }
             }
         }
@@ -534,6 +578,18 @@ pub trait WorldReactivityExt {
         owner: Entity,
     ) -> EntityWorldMut<'_>;
 
+    fn spawn_async_memo<T, E, F, Fut>(
+        &mut self,
+        function: F,
+        value: ReadSignalHandle<T>,
+        owner: Entity,
+    ) -> EntityWorldMut<'_>
+    where
+        T: SignalValue,
+        E: SignalValue,
+        F: FnMut(EffectContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<T, E>> + Send + 'static;
+
     fn spawn_owner(&mut self) -> EntityWorldMut<'_>;
 }
 
@@ -562,6 +618,32 @@ impl WorldReactivityExt for World {
         let entity = self.resource_scope(|world, mut memo_order: Mut<MemoOrder>| {
             let entity = world
                 .spawn((Memo(FunctionMemo::new(Box::new(cb))), Signal(Box::new(()))))
+                .id();
+            memo_order.0.push(entity);
+            entity
+        });
+        register_owned(self, owner, entity, OwnedKind::Memo);
+        self.entity_mut(entity)
+    }
+
+    fn spawn_async_memo<T, E, F, Fut>(
+        &mut self,
+        function: F,
+        value: ReadSignalHandle<T>,
+        owner: Entity,
+    ) -> EntityWorldMut<'_>
+    where
+        T: SignalValue,
+        E: SignalValue,
+        F: FnMut(EffectContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<T, E>> + Send + 'static,
+    {
+        let entity = self.resource_scope(|world, mut memo_order: Mut<MemoOrder>| {
+            let entity = world
+                .spawn((
+                    AsyncMemo::new(function, value, owner),
+                    Signal(Box::new(AsyncStatus::<E>::Pending { has_value: false })),
+                ))
                 .id();
             memo_order.0.push(entity);
             entity
@@ -628,6 +710,10 @@ impl Owner {
     }
 }
 
+/// System set for committing completed async memo tasks.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ApplyAsyncSet;
+
 /// System set for memo recomputation.
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ApplyMemoSet;
@@ -648,11 +734,16 @@ pub struct ReactivitySchedule;
 impl Plugin for ReactivityPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<MemoOrder>()
+            .init_resource::<AsyncRuntime>()
             .init_schedule(ReactivitySchedule)
-            .configure_sets(ReactivitySchedule, (ApplyMemoSet, ApplyEffectSet).chain())
+            .configure_sets(
+                ReactivitySchedule,
+                (ApplyAsyncSet, ApplyMemoSet, ApplyEffectSet).chain(),
+            )
             .add_systems(
                 ReactivitySchedule,
                 (
+                    apply_async_completions.in_set(ApplyAsyncSet),
                     apply_memo.in_set(ApplyMemoSet),
                     apply_effect.in_set(ApplyEffectSet),
                 ),

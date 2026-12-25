@@ -15,7 +15,7 @@ pub use view::*;
 pub use bevy_scene::bsn;
 
 pub use leimi_compose::{
-    ComposePlugin, Operation, Operations, ScopedSystemSet, add_scoped_system_driver,
+    ComposePlugin, Operation, Operations, ScopedSystemSet, add_scoped_system_driver, async_memo,
     component_signal, effect, memo, observer, observer_on, on_cleanup, on_mount, operation,
     resource_signal, signal, system,
 };
