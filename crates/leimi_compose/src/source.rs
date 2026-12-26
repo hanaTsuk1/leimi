@@ -68,11 +68,11 @@ pub(crate) fn configure(app: &mut App) {
 pub fn component_signal<C, T, F>(target: EntityHandle, select: F) -> ReadSignalHandle<T>
 where
     C: Component,
-    T: PartialEq + Clone + Send + Sync + 'static,
+    T: PartialEq + Send + Sync + 'static,
     F: Fn(Option<&C>) -> T + Send + Sync + 'static,
 {
     let initial = select(None);
-    let handle = signal(initial.clone());
+    let handle = signal(initial);
     let cleanup_handle = handle.clone();
     let source_handle = handle.clone();
 
@@ -89,7 +89,6 @@ where
 
         let mut initialized = false;
         let mut present = false;
-        let mut last = initial;
         let poll_handle = source_handle;
 
         let poll: Poll = Box::new(move |world, last_run, this_run| {
@@ -120,13 +119,7 @@ where
 
             initialized = true;
             present = now_present;
-
-            if next != last {
-                let _ = poll_handle.try_set_world(world, |value| {
-                    *value = next.clone();
-                });
-                last = next;
-            }
+            let _ = poll_handle.try_set_to_world(world, next);
         });
 
         add_source(world, id, poll);
@@ -146,11 +139,11 @@ where
 pub fn resource_signal<R, T, F>(select: F) -> ReadSignalHandle<T>
 where
     R: Resource,
-    T: PartialEq + Clone + Send + Sync + 'static,
+    T: PartialEq + Send + Sync + 'static,
     F: Fn(Option<&R>) -> T + Send + Sync + 'static,
 {
     let initial = select(None);
-    let handle = signal(initial.clone());
+    let handle = signal(initial);
     let cleanup_handle = handle.clone();
     let source_handle = handle.clone();
 
@@ -167,7 +160,6 @@ where
 
         let mut initialized = false;
         let mut present = false;
-        let mut last = initial;
         let poll_handle = source_handle;
 
         let poll: Poll = Box::new(move |world, last_run, this_run| {
@@ -187,13 +179,7 @@ where
 
             initialized = true;
             present = now_present;
-
-            if next != last {
-                let _ = poll_handle.try_set_world(world, |value| {
-                    *value = next.clone();
-                });
-                last = next;
-            }
+            let _ = poll_handle.try_set_to_world(world, next);
         });
 
         add_source(world, id, poll);

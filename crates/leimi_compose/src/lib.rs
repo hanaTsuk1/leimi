@@ -32,6 +32,8 @@ use leimi_reactivity::{
 type Declaration = Box<dyn FnOnce(&mut World, Entity) + Send + 'static>;
 mod source;
 pub use source::{component_signal, resource_signal};
+mod selector;
+pub use selector::*;
 type Cleanup = Box<dyn FnOnce(&mut World) + Send + 'static>;
 
 /// Runs cleanup callbacks when the view owner is despawned.
@@ -57,7 +59,7 @@ fn run_scope_cleanup(mut world: DeferredWorld, context: HookContext) {
     });
 }
 
-fn add_scope_cleanup(world: &mut World, owner: Entity, cleanup: Cleanup) {
+pub(crate) fn add_scope_cleanup(world: &mut World, owner: Entity, cleanup: Cleanup) {
     if let Some(scope) = world.get::<ScopeCleanup>(owner) {
         scope.callbacks.lock().unwrap().push(cleanup);
         return;
@@ -252,6 +254,13 @@ pub struct ComposeBuilder {
 }
 
 impl ComposeBuilder {
+    pub(crate) fn push_state_declaration(
+        &mut self,
+        declaration: impl FnOnce(&mut World, Entity) + Send + 'static,
+    ) {
+        self.state.push(Box::new(declaration));
+    }
+
     pub fn signal<T: SignalValue>(&mut self, value: T) -> SignalHandle<T> {
         let handle = SignalHandle::new();
         let bound = handle.clone();
@@ -285,12 +294,9 @@ impl ComposeBuilder {
         Fut: Future<Output = Result<T, E>> + Send + 'static,
     {
         let handle = AsyncHandle::new();
-        let value = handle.value();
-        let status = handle.status();
-        let refresh = handle.refresh_handle();
+        let spawned = handle.clone();
         self.state.push(Box::new(move |world, owner| {
-            let entity = world.spawn_async_memo(function, value, refresh, owner).id();
-            status.bind(entity);
+            world.spawn_async_memo(function, &spawned, owner);
         }));
         handle
     }
@@ -474,7 +480,7 @@ pub fn take() -> ComposeBuilder {
     })
 }
 
-fn with_current_builder<R>(function: impl FnOnce(&mut ComposeBuilder) -> R) -> R {
+pub(crate) fn with_current_builder<R>(function: impl FnOnce(&mut ComposeBuilder) -> R) -> R {
     CURRENT_COMPOSE.with(|slot| {
         let mut slot = slot.borrow_mut();
         let builder = slot

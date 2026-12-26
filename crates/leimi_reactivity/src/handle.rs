@@ -10,7 +10,7 @@ use bevy_ecs::{
     world::World,
 };
 
-use crate::{EffectContext, Signal};
+use crate::{EffectContext, Signal, SignalMutExt, SignalValue};
 
 /// Reading a reactive value through an [`EffectContext`].
 ///
@@ -149,34 +149,88 @@ impl<T: 'static> SignalHandle<T> {
         ctx.get(self.get_entity())
     }
 
-    /// Mutates the signal value.
+    /// Mutates the signal value, marking the signal changed only when the
+    /// value actually changes.
     #[track_caller]
-    pub fn set(&self, ctx: &mut EffectContext, function: impl Fn(&mut T)) {
-        ctx.set(self.get_entity(), function);
-    }
-
-    /// Mutates the signal value only when it actually changes.
-    #[track_caller]
-    pub fn set_if_neq(&self, ctx: &mut EffectContext, function: impl FnOnce(&mut T))
+    pub fn set(&self, ctx: &mut EffectContext, function: impl Fn(&mut T))
     where
         T: PartialEq + Clone,
     {
-        ctx.set_if_neq(self.get_entity(), function);
+        ctx.set(self.get_entity(), function);
+    }
+
+    /// Replaces the signal value with an owned value, marking the signal
+    /// changed only when the value actually changes.
+    ///
+    /// Unlike [`set`](Self::set), this does not clone the old value. Returns
+    /// whether the signal changed.
+    #[track_caller]
+    pub fn set_to(&self, ctx: &mut EffectContext, value: T) -> bool
+    where
+        T: SignalValue,
+    {
+        ctx.set_to(self.get_entity(), value)
+    }
+
+    /// Mutates the signal value without comparing it and always marks the
+    /// signal changed.
+    #[track_caller]
+    pub fn set_always(&self, ctx: &mut EffectContext, function: impl FnOnce(&mut T)) {
+        ctx.set_always(self.get_entity(), function);
+    }
+
+    /// Marks the signal changed without reading or writing its value.
+    #[track_caller]
+    pub fn touch(&self, ctx: &mut EffectContext) {
+        ctx.touch(self.get_entity());
     }
 
     /// Mutates the signal value directly through the world.
     ///
+    /// The signal is marked changed only when the value actually changes.
+    ///
     /// Returns `false` when the handle is unbound or the signal entity no
     /// longer exists.
     #[track_caller]
-    pub fn try_set_world(&self, world: &mut World, function: impl FnOnce(&mut T)) -> bool {
+    pub fn try_set_world(&self, world: &mut World, function: impl FnOnce(&mut T)) -> bool
+    where
+        T: PartialEq + Clone,
+    {
         let Some(entity) = self.try_get_entity() else {
             return false;
         };
         let Some(mut signal) = world.get_mut::<Signal>(entity) else {
             return false;
         };
-        function(signal.get_mut::<T>());
+        let value = signal.bypass_change_detection().get_mut::<T>();
+        let mut next = value.clone();
+        function(&mut next);
+        if next != *value {
+            *value = next;
+            signal.set_changed();
+        }
+        true
+    }
+
+    /// Replaces the signal value with an owned value directly through the
+    /// world.
+    ///
+    /// The signal is marked changed only when the value actually changes.
+    ///
+    /// Returns `false` when the handle is unbound or the signal entity no
+    /// longer exists.
+    #[track_caller]
+    pub fn try_set_to_world(&self, world: &mut World, value: T) -> bool
+    where
+        T: SignalValue,
+    {
+        let Some(entity) = self.try_get_entity() else {
+            return false;
+        };
+        let Some(mut signal) = world.get_mut::<Signal>(entity) else {
+            return false;
+        };
+        signal.set_if_changed(value);
         true
     }
 }
@@ -339,20 +393,10 @@ pub struct ReadSignalQuery<'w, 's> {
 }
 
 impl<'w, 's> SignalQuery<'w, 's> {
-    /// Mutates the value associated with `handle`.
+    /// Mutates the value associated with `handle`, marking the signal changed
+    /// only when the value actually changes.
     #[track_caller]
-    pub fn set<T: 'static>(&mut self, handle: &SignalHandle<T>, cb: impl FnOnce(&mut T)) {
-        let mut signal = self
-            .query
-            .get_mut(handle.get_entity())
-            .expect("signal handle must point to a live signal entity");
-        let value = signal.get_mut::<T>();
-        cb(value);
-    }
-
-    /// Mutates the signal value only when it actually changes.
-    #[track_caller]
-    pub fn set_if_neq<T: 'static + PartialEq + Clone>(
+    pub fn set<T: 'static + PartialEq + Clone>(
         &mut self,
         handle: &SignalHandle<T>,
         cb: impl FnOnce(&mut T),
@@ -368,6 +412,43 @@ impl<'w, 's> SignalQuery<'w, 's> {
             *value = next;
             signal.set_changed();
         }
+    }
+
+    /// Mutates the value associated with `handle` without comparing it and
+    /// always marks the signal changed.
+    #[track_caller]
+    pub fn set_always<T: 'static>(&mut self, handle: &SignalHandle<T>, cb: impl FnOnce(&mut T)) {
+        let mut signal = self
+            .query
+            .get_mut(handle.get_entity())
+            .expect("signal handle must point to a live signal entity");
+        let value = signal.get_mut::<T>();
+        cb(value);
+    }
+
+    /// Replaces the value associated with `handle` with an owned value,
+    /// marking the signal changed only when the value actually changes.
+    ///
+    /// Unlike [`set`](Self::set), this does not clone the old value. Returns
+    /// whether the signal changed.
+    #[track_caller]
+    pub fn set_to<T: SignalValue>(&mut self, handle: &SignalHandle<T>, value: T) -> bool {
+        let mut signal = self
+            .query
+            .get_mut(handle.get_entity())
+            .expect("signal handle must point to a live signal entity");
+        signal.set_if_changed(value)
+    }
+
+    /// Marks the signal associated with `handle` as changed without reading or
+    /// writing its value.
+    #[track_caller]
+    pub fn touch<T: 'static>(&mut self, handle: &impl HandleEntity<T>) {
+        let mut signal = self
+            .query
+            .get_mut(handle.get_entity())
+            .expect("signal handle must point to a live signal entity");
+        signal.set_changed();
     }
 
     /// Reads the value associated with `handle` without registering a reactive dependency.

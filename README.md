@@ -4,7 +4,8 @@
 
 ## 功能
 
-- `signal` / `memo` / `effect` 声明响应式，`memo` 和 `effect` 在依赖的 `signal` 变化时重新执行
+- `signal` / `memo` / `effect` 声明响应式，`memo` 和 `effect` 在依赖的 `signal` 变化时重新执行；值要求 `PartialEq`，值不变不传播
+- `selector` 按 key 订阅选中状态，选择变化时只唤醒旧、新 key
 - `async_memo` 声明异步数据，`loading` / `errored` 负责加载和错误边界
 - 用 Bevy 自带的 `bsn!` / `bsn_list!` 描述场景
 - `view!` 把响应式声明和 BSN 场景组合在一起
@@ -144,6 +145,24 @@ fn panel(show: SignalHandle<bool>) -> impl View {
 
 条件可以是普通 `bool`、`SignalHandle<bool>`（包括 memo），或 `|ctx| -> bool` 闭包
 
+## 相等性与 selector
+
+signal 和 memo 的值要求 `PartialEq`：`set` 只在值变化时标记 signal，`memo` 输出相等时也不通知下游。`set` 需要 `Clone`；新值已经拥有时用 `set_to`，强制通知用 `set_always` 或 `touch`。
+
+`selector` 读取选择信号，为每个 key 建立独立的 bool 信号，切换选择时只更新旧、新 key。key 的类型与选择值相同；需要「未选中」时把选择值设为 `Option<K>`，key 也传 `Option<K>`。selector 和它的 key 都要在 view recipe 中声明：
+
+```rust
+let selected = signal(0u32);
+let selector = selector(selected);
+let is_selected = selector.selected(0u32);
+```
+
+`is_selected` 是 `ReadSignalHandle<bool>`，可直接用于条件、绑定或 memo。列表项用 `selected_for` 从 item 取 key：
+
+```rust
+let is_selected = selector.selected_for(&item, |item| item.id);
+```
+
 
 ## 列表渲染
 
@@ -255,7 +274,7 @@ fn use_hovered(target: EntityHandle) -> ReadSignalHandle<bool> {
             .try_get_entity()
             .and_then(|entity| components.get(entity).ok())
             .is_some_and(Hovered::get);
-        signals.set_if_neq(&writer, |slot| *slot = value);
+        signals.set(&writer, |slot| *slot = value);
     });
 
     hovered.read()
@@ -277,7 +296,7 @@ fn sync_hovered(
     for (entity, hovered) in &changed {
         if let Some(handles) = subscriptions.by_entity.get(&entity) {
             for handle in handles {
-                signals.set_if_neq(handle, |slot| *slot = hovered.get());
+                signals.set(handle, |slot| *slot = hovered.get());
             }
         }
     }

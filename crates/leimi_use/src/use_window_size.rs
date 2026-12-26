@@ -116,7 +116,7 @@ fn sync_window_size(
         if !entities.contains(entity) {
             return false;
         }
-        signals.set_if_neq(handle, |value| *value = size);
+        signals.set(handle, |value| *value = size);
         true
     });
 }

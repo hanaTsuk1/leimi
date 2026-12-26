@@ -28,14 +28,48 @@ pub use async_memo::{
 };
 pub(crate) use async_memo::{AsyncMemo, apply_async_completions};
 
-pub trait SignalValue: Any + Send + Sync {}
+/// A value stored in a [`Signal`].
+///
+/// Every value type used by a signal must implement [`PartialEq`]: writes only
+/// mark the signal changed when the new value differs from the stored one.
+/// Signals with values that intentionally need a different notion of equality
+/// can wrap that value in a type that implements `PartialEq` accordingly.
+///
+/// The trait is implemented automatically for all suitable types. The method
+/// is an implementation detail used to compare type-erased values.
+pub trait SignalValue: Any + Send + Sync {
+    #[doc(hidden)]
+    fn value_eq(&self, other: &dyn Any) -> bool;
+}
 
-impl<T: Any + Send + Sync> SignalValue for T {}
+impl<T: Any + Send + Sync + PartialEq> SignalValue for T {
+    fn value_eq(&self, other: &dyn Any) -> bool {
+        other.downcast_ref::<T>().is_some_and(|other| self == other)
+    }
+}
 
 #[derive(Component)]
 pub struct Signal(Box<dyn SignalValue>);
 
 impl Signal {
+    fn set_value_if_changed<T: SignalValue>(&mut self, value: T) -> bool {
+        let current = self.get_mut::<T>();
+        if current.value_eq(&value) {
+            false
+        } else {
+            *current = value;
+            true
+        }
+    }
+
+    fn replace_boxed_if_changed(&mut self, value: Signal) -> bool {
+        let changed = !self.0.value_eq(value.0.as_ref());
+        if changed {
+            *self = value;
+        }
+        changed
+    }
+
     #[track_caller]
     pub fn get<T: 'static>(&self) -> &T {
         if let Some(value) = self.try_get() {
@@ -65,6 +99,32 @@ impl Signal {
     pub fn try_get_mut<T: 'static>(&mut self) -> Option<&mut T> {
         let value = self.0.as_mut();
         (value as &mut dyn Any).downcast_mut::<T>()
+    }
+}
+
+pub(crate) trait SignalMutExt {
+    fn set_if_changed(&mut self, value: impl SignalValue) -> bool;
+
+    fn set_boxed_if_changed(&mut self, value: Signal) -> bool;
+}
+
+impl SignalMutExt for Mut<'_, Signal> {
+    fn set_if_changed(&mut self, value: impl SignalValue) -> bool {
+        let changed = self.bypass_change_detection().set_value_if_changed(value);
+        if changed {
+            self.set_changed();
+        }
+        changed
+    }
+
+    fn set_boxed_if_changed(&mut self, value: Signal) -> bool {
+        let changed = self
+            .bypass_change_detection()
+            .replace_boxed_if_changed(value);
+        if changed {
+            self.set_changed();
+        }
+        changed
     }
 }
 
@@ -176,22 +236,7 @@ impl<'qw, 'qs, 'cw, 'cs, 'a> EffectContext<'qw, 'qs, 'cw, 'cs, 'a> {
     }
 
     #[track_caller]
-    pub fn set<T: 'static>(&mut self, entity: Entity, cb: impl Fn(&mut T)) {
-        if let Ok(mut signal) = self.signals.get_mut(entity) {
-            let value = signal.get_mut::<T>();
-            cb(value);
-        } else {
-            panic!("entity has no signal while calling `set`");
-        }
-    }
-
-    /// Mutates a signal only when the value actually changes.
-    #[track_caller]
-    pub fn set_if_neq<T: 'static + PartialEq + Clone>(
-        &mut self,
-        entity: Entity,
-        cb: impl FnOnce(&mut T),
-    ) {
+    pub fn set<T: 'static + PartialEq + Clone>(&mut self, entity: Entity, cb: impl Fn(&mut T)) {
         if let Ok(mut signal) = self.signals.get_mut(entity) {
             let value = signal.bypass_change_detection().get_mut::<T>();
             let mut next = value.clone();
@@ -201,7 +246,43 @@ impl<'qw, 'qs, 'cw, 'cs, 'a> EffectContext<'qw, 'qs, 'cw, 'cs, 'a> {
                 signal.set_changed();
             }
         } else {
-            panic!("entity has no signal while calling `set_if_neq`");
+            panic!("entity has no signal while calling `set`");
+        }
+    }
+
+    /// Replaces a signal value with an owned value, marking the signal changed
+    /// only when the value actually changes.
+    ///
+    /// Unlike [`set`](Self::set), this does not clone the old value. Returns
+    /// whether the signal changed.
+    #[track_caller]
+    pub fn set_to<T: SignalValue>(&mut self, entity: Entity, value: T) -> bool {
+        if let Ok(mut signal) = self.signals.get_mut(entity) {
+            signal.set_if_changed(value)
+        } else {
+            panic!("entity has no signal while calling `set_to`");
+        }
+    }
+
+    /// Mutates a signal without comparing the value and always marks it as
+    /// changed, so dependents rerun even when the value stays equal.
+    #[track_caller]
+    pub fn set_always<T: 'static>(&mut self, entity: Entity, cb: impl FnOnce(&mut T)) {
+        if let Ok(mut signal) = self.signals.get_mut(entity) {
+            let value = signal.get_mut::<T>();
+            cb(value);
+        } else {
+            panic!("entity has no signal while calling `set_always`");
+        }
+    }
+
+    /// Marks a signal as changed without reading or writing its value.
+    #[track_caller]
+    pub fn touch(&mut self, entity: Entity) {
+        if let Ok(mut signal) = self.signals.get_mut(entity) {
+            signal.set_changed();
+        } else {
+            panic!("entity has no signal while calling `touch`");
         }
     }
 
@@ -467,7 +548,7 @@ fn apply_memo(world: &mut World, system_state: &mut SystemState<ApplyMemoParams>
                     let value = memo.run(ctx);
 
                     if let Ok(mut signal) = signals.get_mut(entity) {
-                        *signal = value;
+                        signal.set_boxed_if_changed(value);
                     }
                 }
             } else if let Ok((mut async_memo, effect_dependency)) = async_memos.get_mut(entity) {
@@ -581,8 +662,7 @@ pub trait WorldReactivityExt {
     fn spawn_async_memo<T, E, F, Fut>(
         &mut self,
         function: F,
-        value: ReadSignalHandle<T>,
-        refresh: SignalHandle<u64>,
+        handle: &AsyncHandle<T, E>,
         owner: Entity,
     ) -> EntityWorldMut<'_>
     where
@@ -630,8 +710,7 @@ impl WorldReactivityExt for World {
     fn spawn_async_memo<T, E, F, Fut>(
         &mut self,
         function: F,
-        value: ReadSignalHandle<T>,
-        refresh: SignalHandle<u64>,
+        handle: &AsyncHandle<T, E>,
         owner: Entity,
     ) -> EntityWorldMut<'_>
     where
@@ -640,13 +719,18 @@ impl WorldReactivityExt for World {
         F: FnMut(EffectContext) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<T, E>> + Send + 'static,
     {
-        let refresh_entity = self.spawn_signal(0u64, owner).id();
-        refresh.bind(refresh_entity);
+        let refresh_entity = self.spawn_signal((), owner).id();
+        handle.refresh.bind(refresh_entity);
 
         let entity = self.resource_scope(|world, mut memo_order: Mut<MemoOrder>| {
             let entity = world
                 .spawn((
-                    AsyncMemo::new(function, value, refresh, owner),
+                    AsyncMemo::new(
+                        function,
+                        handle.value.clone(),
+                        handle.refresh.clone(),
+                        owner,
+                    ),
                     Signal(Box::new(AsyncStatus::<E>::Pending { has_value: false })),
                 ))
                 .id();
@@ -654,6 +738,7 @@ impl WorldReactivityExt for World {
             entity
         });
         register_owned(self, owner, entity, OwnedKind::Memo);
+        handle.status.bind(entity);
         self.entity_mut(entity)
     }
 
@@ -883,7 +968,7 @@ mod tests {
     struct Runs(AtomicUsize);
 
     #[test]
-    fn set_if_neq_does_not_notify_when_unchanged() {
+    fn set_does_not_notify_when_unchanged() {
         let mut app = App::new();
         app.add_plugins(ReactivityPlugin);
         app.init_resource::<Runs>();
@@ -910,7 +995,7 @@ mod tests {
         let setter = handle.clone();
         app.world_mut()
             .run_system_once(move |mut signals: SignalQuery| {
-                signals.set_if_neq(&setter, |value| *value = 0);
+                signals.set(&setter, |value| *value = 0);
             })
             .unwrap();
         app.update();
@@ -919,11 +1004,186 @@ mod tests {
         let setter = handle;
         app.world_mut()
             .run_system_once(move |mut signals: SignalQuery| {
-                signals.set_if_neq(&setter, |value| *value = 1);
+                signals.set(&setter, |value| *value = 1);
             })
             .unwrap();
         app.update();
         assert_eq!(app.world().resource::<Runs>().0.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn set_always_and_touch_notify_unchanged_values() {
+        let mut app = App::new();
+        app.add_plugins(ReactivityPlugin).init_resource::<Runs>();
+
+        let (owner, signal_entity) = {
+            let world = app.world_mut();
+            let owner = world.spawn_owner().id();
+            let signal = world.spawn_signal(0u32, owner).id();
+            (owner, signal)
+        };
+        let handle: SignalHandle<u32> = SignalHandle::from_entity(signal_entity);
+
+        let effect_handle = handle.clone();
+        app.world_mut().spawn_effect(
+            move |ctx| {
+                let _ = ctx.get::<u32>(effect_handle.get_entity());
+                ctx.resource::<Runs>().0.fetch_add(1, Ordering::SeqCst);
+            },
+            owner,
+        );
+        app.update();
+        assert_eq!(app.world().resource::<Runs>().0.load(Ordering::SeqCst), 1);
+
+        let setter = handle.clone();
+        app.world_mut()
+            .run_system_once(move |mut signals: SignalQuery| {
+                signals.set_always(&setter, |value| *value = 0);
+            })
+            .unwrap();
+        app.update();
+        assert_eq!(app.world().resource::<Runs>().0.load(Ordering::SeqCst), 2);
+
+        let toucher = handle;
+        app.world_mut()
+            .run_system_once(move |mut signals: SignalQuery| {
+                signals.touch(&toucher);
+            })
+            .unwrap();
+        app.update();
+        assert_eq!(app.world().resource::<Runs>().0.load(Ordering::SeqCst), 3);
+    }
+
+    #[derive(PartialEq)]
+    struct NonClone(u32);
+
+    #[test]
+    fn set_to_replaces_without_clone_and_skips_equal_values() {
+        let mut app = App::new();
+        app.add_plugins(ReactivityPlugin).init_resource::<Runs>();
+
+        let (owner, signal_entity) = {
+            let world = app.world_mut();
+            let owner = world.spawn_owner().id();
+            let signal = world.spawn_signal(NonClone(0), owner).id();
+            (owner, signal)
+        };
+        let handle: SignalHandle<NonClone> = SignalHandle::from_entity(signal_entity);
+
+        let effect_handle = handle.clone();
+        app.world_mut().spawn_effect(
+            move |ctx| {
+                let _ = ctx.get::<NonClone>(effect_handle.get_entity());
+                ctx.resource::<Runs>().0.fetch_add(1, Ordering::SeqCst);
+            },
+            owner,
+        );
+        app.update();
+        assert_eq!(app.world().resource::<Runs>().0.load(Ordering::SeqCst), 1);
+
+        let setter = handle.clone();
+        let changed = app
+            .world_mut()
+            .run_system_once(move |mut signals: SignalQuery| signals.set_to(&setter, NonClone(0)))
+            .unwrap();
+        assert!(!changed);
+        app.update();
+        assert_eq!(app.world().resource::<Runs>().0.load(Ordering::SeqCst), 1);
+
+        let setter = handle;
+        let changed = app
+            .world_mut()
+            .run_system_once(move |mut signals: SignalQuery| signals.set_to(&setter, NonClone(1)))
+            .unwrap();
+        assert!(changed);
+        app.update();
+        assert_eq!(app.world().resource::<Runs>().0.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            app.world()
+                .entity(signal_entity)
+                .get::<Signal>()
+                .unwrap()
+                .try_get::<NonClone>()
+                .unwrap()
+                .0,
+            1
+        );
+    }
+
+    #[derive(Resource, Default)]
+    struct MemoRuns {
+        memos: AtomicUsize,
+        effects: AtomicUsize,
+    }
+
+    #[test]
+    fn memo_does_not_notify_when_output_is_unchanged() {
+        let mut app = App::new();
+        app.add_plugins(ReactivityPlugin)
+            .init_resource::<MemoRuns>();
+
+        let (owner, input, memo) = {
+            let world = app.world_mut();
+            let owner = world.spawn_owner().id();
+            let input = world.spawn_signal(0u32, owner).id();
+            let memo = world
+                .spawn_memo(
+                    move |ctx| {
+                        let value = *ctx.get::<u32>(input);
+                        ctx.resource::<MemoRuns>()
+                            .memos
+                            .fetch_add(1, Ordering::SeqCst);
+                        (value % 2).into_signal()
+                    },
+                    owner,
+                )
+                .id();
+            (owner, input, memo)
+        };
+
+        let memo_handle = ReadSignalHandle::<u32>::from_entity(memo);
+        app.world_mut().spawn_effect(
+            move |ctx| {
+                let _ = *memo_handle.get(&ctx);
+                ctx.resource::<MemoRuns>()
+                    .effects
+                    .fetch_add(1, Ordering::SeqCst);
+            },
+            owner,
+        );
+
+        app.update();
+        {
+            let runs = app.world().resource::<MemoRuns>();
+            assert_eq!(runs.memos.load(Ordering::SeqCst), 1);
+            assert_eq!(runs.effects.load(Ordering::SeqCst), 1);
+        }
+
+        let setter = SignalHandle::<u32>::from_entity(input);
+        app.world_mut()
+            .run_system_once(move |mut signals: SignalQuery| {
+                signals.set(&setter, |value| *value = 2);
+            })
+            .unwrap();
+        app.update();
+        {
+            let runs = app.world().resource::<MemoRuns>();
+            assert_eq!(runs.memos.load(Ordering::SeqCst), 2);
+            assert_eq!(runs.effects.load(Ordering::SeqCst), 1);
+        }
+
+        let setter = SignalHandle::<u32>::from_entity(input);
+        app.world_mut()
+            .run_system_once(move |mut signals: SignalQuery| {
+                signals.set(&setter, |value| *value = 3);
+            })
+            .unwrap();
+        app.update();
+        {
+            let runs = app.world().resource::<MemoRuns>();
+            assert_eq!(runs.memos.load(Ordering::SeqCst), 3);
+            assert_eq!(runs.effects.load(Ordering::SeqCst), 2);
+        }
     }
 
     #[test]

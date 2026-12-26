@@ -118,7 +118,7 @@ fn sync_hover(
     for (target, hovered) in &changed {
         if let Some(handles) = registry.by_target.get(&target) {
             for handle in handles {
-                signals.set_if_neq(handle, |value| *value = hovered.get());
+                signals.set(handle, |value| *value = hovered.get());
             }
         }
     }
@@ -126,7 +126,7 @@ fn sync_hover(
     for target in removed.read() {
         if let Some(handles) = registry.by_target.get(&target) {
             for handle in handles {
-                signals.set_if_neq(handle, |value| *value = false);
+                signals.set(handle, |value| *value = false);
             }
         }
     }
