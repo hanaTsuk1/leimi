@@ -15,7 +15,7 @@ use leimi_reactivity::{
     Effect, Memo, ReactivityPlugin, ReadSignalHandle, Signal, SignalHandle, WorldReactivityExt,
 };
 use leimi_view::{
-    KeyedListExt, ListCollection, View, ViewInstance, ViewPlugin, bind, memo, signal, view,
+    ListCollection, ListExt, View, ViewInstance, ViewPlugin, bind, memo, signal, view,
 };
 
 #[derive(Component, Default, Clone, Debug, PartialEq)]
@@ -653,5 +653,281 @@ fn top_level_list_roots_are_owned_by_hidden_owner() {
     app.world_mut().entity_mut(owner).despawn();
     app.world_mut().flush();
     assert_eq!(labels(app.world_mut()), Vec::<String>::new());
+    assert_eq!(reactivity_counts(app.world_mut()), (0, 0, 0));
+}
+
+fn spawn_root(app: &mut App, view: impl View) -> Entity {
+    let world = app.world_mut();
+    let instance: ViewInstance = world.run_system_once(view.spawn()).unwrap();
+    instance.root().unwrap()
+}
+
+fn usize_signal_count(world: &mut World) -> usize {
+    world
+        .query_filtered::<Entity, (With<Signal>, Without<Memo>)>()
+        .iter(world)
+        .filter(|&entity| {
+            world
+                .entity(entity)
+                .get::<Signal>()
+                .is_some_and(|signal| signal.try_get::<usize>().is_some())
+        })
+        .count()
+}
+
+fn row_view_with_index(row: ReadSignalHandle<Row>, index: ReadSignalHandle<usize>) -> impl View {
+    view! {
+        let local = signal(0u32);
+        let text = memo(|ctx| {
+            let current = row.get(&ctx);
+            let position = *index.get(&ctx);
+            let local_value = *local.get(&ctx);
+            format!("{position}:{}:{local_value}", current.text)
+        });
+
+        bsn! {
+            #root
+            Label(bind(text))
+        }
+    }
+}
+
+fn keyed_index_list_view() -> impl View {
+    view! {
+        let items = signal(vec![row(1, "one"), row(2, "two"), row(3, "three")]);
+
+        bsn! {
+            #root
+            Children [
+                #head
+                Label("head")
+                --
+                for (row, index) in items.keyed(|row| row.id) {
+                    >row_view_with_index(row, index)
+                }
+                --
+                #tail
+                Label("tail")
+            ]
+        }
+    }
+}
+
+#[test]
+fn keyed_list_index_signal_follows_position_and_preserves_rows() {
+    let mut app = setup_app();
+    let root = spawn_root(&mut app, keyed_index_list_view());
+    settle(&mut app);
+    assert_eq!(
+        root_labels(app.world_mut(), root),
+        ["head", "0:one:0", "1:two:0", "2:three:0", "tail"]
+    );
+    assert_eq!(usize_signal_count(app.world_mut()), 3);
+
+    set_all_row_states(app.world_mut(), 4);
+    settle(&mut app);
+    assert_eq!(
+        root_labels(app.world_mut(), root),
+        ["head", "0:one:4", "1:two:4", "2:three:4", "tail"]
+    );
+
+    set_items(app.world_mut(), vec![row(3, "three"), row(1, "one")]);
+    settle(&mut app);
+    assert_eq!(
+        root_labels(app.world_mut(), root),
+        ["head", "0:three:4", "1:one:4", "tail"]
+    );
+    assert_eq!(usize_signal_count(app.world_mut()), 2);
+
+    set_items(
+        app.world_mut(),
+        vec![row(2, "two"), row(3, "THREE"), row(1, "one")],
+    );
+    settle(&mut app);
+    assert_eq!(
+        root_labels(app.world_mut(), root),
+        ["head", "0:two:0", "1:THREE:4", "2:one:4", "tail"]
+    );
+    assert_eq!(usize_signal_count(app.world_mut()), 3);
+
+    set_items(app.world_mut(), vec![]);
+    settle(&mut app);
+    assert_eq!(root_labels(app.world_mut(), root), ["head", "tail"]);
+    assert_eq!(usize_signal_count(app.world_mut()), 0);
+    assert_eq!(item_state_count(app.world_mut()), 0);
+}
+
+#[test]
+fn keyed_list_without_index_does_not_spawn_index_signals() {
+    let mut app = setup_app();
+    let root = spawn_root(&mut app, list_view());
+    settle(&mut app);
+    assert_eq!(
+        root_labels(app.world_mut(), root),
+        ["head", "one:0", "two:0", "tail"]
+    );
+    assert_eq!(usize_signal_count(app.world_mut()), 0);
+}
+
+fn wildcard_index_list_view() -> impl View {
+    view! {
+        let items = signal(vec![row(1, "one"), row(2, "two")]);
+
+        bsn! {
+            #root
+            Children [
+                for (row, _) in items.keyed(|row| row.id) {
+                    >row_view(row)
+                }
+            ]
+        }
+    }
+}
+
+#[test]
+fn keyed_list_accepts_wildcard_index_binding() {
+    let mut app = setup_app();
+    let root = spawn_root(&mut app, wildcard_index_list_view());
+    settle(&mut app);
+    assert_eq!(root_labels(app.world_mut(), root), ["one:0", "two:0"]);
+    assert_eq!(usize_signal_count(app.world_mut()), 0);
+}
+
+fn position_row(row: ReadSignalHandle<Row>, index: usize) -> impl View {
+    view! {
+        let local = signal(index as u32);
+        let text = memo(|ctx| {
+            let current = row.get(&ctx);
+            let local_value = *local.get(&ctx);
+            format!("{index}:{}:{local_value}", current.text)
+        });
+
+        bsn! {
+            #root
+            Label(bind(text))
+        }
+    }
+}
+
+fn indexed_list_view() -> impl View {
+    view! {
+        let items = signal(vec![row(1, "one"), row(2, "two")]);
+
+        bsn! {
+            #root
+            Children [
+                #head
+                Label("head")
+                --
+                for (row, index) in items.indexed() {
+                    >position_row(row, index)
+                }
+                --
+                #tail
+                Label("tail")
+            ]
+        }
+    }
+}
+
+#[test]
+fn indexed_list_reuses_rows_by_position() {
+    let mut app = setup_app();
+    let root = spawn_root(&mut app, indexed_list_view());
+    settle(&mut app);
+    assert_eq!(
+        root_labels(app.world_mut(), root),
+        ["head", "0:one:0", "1:two:1", "tail"]
+    );
+    assert_eq!(usize_signal_count(app.world_mut()), 0);
+    assert_eq!(item_state_count(app.world_mut()), 2);
+
+    set_items(app.world_mut(), vec![row(2, "two"), row(1, "one")]);
+    settle(&mut app);
+    assert_eq!(
+        root_labels(app.world_mut(), root),
+        ["head", "0:two:0", "1:one:1", "tail"]
+    );
+    assert_eq!(item_state_count(app.world_mut()), 2);
+
+    set_items(app.world_mut(), vec![row(2, "TWO")]);
+    settle(&mut app);
+    assert_eq!(
+        root_labels(app.world_mut(), root),
+        ["head", "0:TWO:0", "tail"]
+    );
+    assert_eq!(item_state_count(app.world_mut()), 1);
+
+    set_items(app.world_mut(), vec![row(3, "three"), row(4, "four")]);
+    settle(&mut app);
+    assert_eq!(
+        root_labels(app.world_mut(), root),
+        ["head", "0:three:0", "1:four:1", "tail"]
+    );
+    assert_eq!(item_state_count(app.world_mut()), 2);
+}
+
+fn static_row(row: Row, index: usize) -> impl View {
+    view! {
+        bsn! {
+            #root
+            Label({format!("{index}:{}", row.text)})
+        }
+    }
+}
+
+fn static_list_view() -> impl View {
+    view! {
+        let rows = vec![row(1, "one"), row(2, "two")];
+
+        bsn! {
+            #root
+            Children [
+                #head
+                Label("head")
+                --
+                for (row, index) in rows {
+                    >static_row(row, index)
+                }
+                --
+                #tail
+                Label("tail")
+            ]
+        }
+    }
+}
+
+#[test]
+fn static_list_mounts_plain_items_without_signals() {
+    let mut app = setup_app();
+    let root = spawn_root(&mut app, static_list_view());
+    settle(&mut app);
+    assert_eq!(
+        root_labels(app.world_mut(), root),
+        ["head", "0:one", "1:two", "tail"]
+    );
+    assert_eq!(reactivity_counts(app.world_mut()), (0, 0, 0));
+}
+
+fn static_list_argument_view(rows: Vec<Row>) -> impl View {
+    view! {
+        bsn! {
+            #root
+            Children [
+                for (row, index) in rows {
+                    >static_row(row, index)
+                }
+            ]
+        }
+    }
+}
+
+#[test]
+fn static_list_accepts_a_view_argument() {
+    let mut app = setup_app();
+    let rows = vec![row(1, "one"), row(2, "two")];
+    let root = spawn_root(&mut app, static_list_argument_view(rows));
+    settle(&mut app);
+    assert_eq!(root_labels(app.world_mut(), root), ["0:one", "1:two"]);
     assert_eq!(reactivity_counts(app.world_mut()), (0, 0, 0));
 }

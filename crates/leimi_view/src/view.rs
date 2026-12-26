@@ -1,4 +1,4 @@
-use std::{cell::RefCell, hash::Hash, sync::Arc};
+use std::{cell::RefCell, sync::Arc};
 
 use bevy_app::{App, Plugin};
 use bevy_ecs::{
@@ -16,7 +16,7 @@ use leimi_reactivity::{ApplyEffectSet, ReactivitySchedule, ReadSignalHandle};
 
 use crate::{
     component::{PendingComponentRemovals, retry_pending_component_removals},
-    list::{KeyedList, KeyedListDriver, ListCollection, ListSlotRuntime},
+    list::{ForSource, ListSlotRuntime},
 };
 
 type ChildSpawn =
@@ -134,18 +134,14 @@ pub fn conditional(condition: ReadSignalHandle<usize>, branches: Vec<ViewDef>) -
     with_current_builder(|builder| builder.add_conditional(condition, branches))
 }
 
-/// Registers a keyed list slot for the currently running view recipe.
+/// Registers a list slot for the currently running view recipe.
 #[doc(hidden)]
-pub fn keyed_list_slot<C, K, F>(list: KeyedList<C, K>, item_view: F) -> usize
+pub fn list_slot<S, F>(source: S, use_index: bool, item_view: F) -> usize
 where
-    C: ListCollection + Send + Sync + 'static,
-    C::Item: Clone + PartialEq + Send + Sync + 'static,
-    K: Eq + Hash + Clone + Send + Sync + 'static,
-    F: Fn(ReadSignalHandle<C::Item>) -> ViewDef + Send + Sync + 'static,
+    S: ForSource,
+    F: Fn(S::ItemArg, S::IndexArg) -> ViewDef + Send + Sync + 'static,
 {
-    with_current_builder(|builder| {
-        builder.add_list(Box::new(KeyedListDriver::new(list, item_view)))
-    })
+    with_current_builder(|builder| builder.add_list(source.into_driver(item_view, use_index)))
 }
 
 /// A view that can be spawned into a [`World`].

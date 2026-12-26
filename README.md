@@ -10,7 +10,7 @@
 - `view!` 把响应式声明和 BSN 场景组合在一起
 - 用 `>child()` 在 view 中嵌套其他 view
 - 用 `if` / `else if` / `else` 条件渲染子项
-- 用 `for ... in ...keyed(...)` 渲染 keyed 列表
+- 用 `for ... in ...` 渲染 keyed、index 和静态列表
 - 用 `bind(signal)` 直接绑定组件属性
 - `leimi_use` 提供组合式工具
 
@@ -153,17 +153,20 @@ fn list(items: SignalHandle<Vec<Item>>) -> impl View {
         bsn! {
             #root
             Children [
-                for item in items.keyed(|item| item.id) {
-                    >item_row(item)
+                for (item, index) in items.keyed(|item| item.id) {
+                    >item_row(item, index)
                 }
             ]
         }
     }
 }
 
-fn item_row(item: ReadSignalHandle<Item>) -> impl View {
+fn item_row(item: ReadSignalHandle<Item>, index: ReadSignalHandle<usize>) -> impl View {
     view! {
-        let text = memo(|ctx| item.get(&ctx).text.clone());
+        let text = memo(|ctx| {
+            let position = *index.get(&ctx);
+            format!("{position}: {}", item.get(&ctx).text)
+        });
 
         bsn! {
             #root
@@ -172,6 +175,37 @@ fn item_row(item: ReadSignalHandle<Item>) -> impl View {
     }
 }
 ```
+
+`for` 支持的三种来源：
+
+| 写法 | item | index | 语义 |
+| --- | --- | --- | --- |
+| `items.keyed(|item| item.id)` | `ReadSignalHandle<Item>` | `ReadSignalHandle<usize>`（可选） | 按 key 复用行，重排不重建；index 随位置变化 |
+| `items.indexed()` | `ReadSignalHandle<Item>` | `usize`（可选） | 按位置复用行；位置上的内容变化，index 不变 |
+| 普通集合 `rows` | `Item` | `usize`（可选） | 静态挂载一次，不创建列表级 signal |
+
+`.keyed()` / `.indexed()` 来自 `ListExt`。`index` 只有在写成 `for (item, index)` 时才会提供。
+
+普通集合必须能产出 owned item（`Vec`、数组、迭代器等），列表本身不会创建 signal：
+
+```rust
+fn static_list(rows: Vec<Row>) -> impl View {
+    view! {
+        bsn! {
+            #root
+            Children [
+                for (row, index) in rows {
+                    >static_row(row, index)
+                }
+            ]
+        }
+    }
+}
+```
+
+普通集合如果作为 view 参数从外部传入，recipe 每次执行会 clone 外层捕获，所以源集合还需要 `Clone`；也可以在 recipe 内直接构造。
+
+`static_row` 直接接收 `Row` 和 `usize`；需要响应式更新时改用 signal + `.keyed()` 或 `.indexed()`。
 
 ## 异步数据与边界
 

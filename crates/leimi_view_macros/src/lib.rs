@@ -28,10 +28,17 @@ use syn::{
 /// single scene item and is mounted or unmounted reactively. The condition
 /// accepts `bool`, `SignalHandle<bool>`, `ReadSignalHandle<bool>`, or a closure taking `&EffectContext`.
 ///
-/// `for item in source.keyed(key)` entries are keyed list child items. The
-/// source must be a `KeyedList` (normally from [`KeyedListExt::keyed`]). The
-/// body is a single scene item and receives the item as a
-/// `ReadSignalHandle<_>`.
+/// `for item in source` entries are list child items. The body is a single
+/// scene item. The source decides what the item and optional index bindings
+/// are:
+///
+/// - `source.keyed(key)` is a reactive keyed list. The item is a
+///   `ReadSignalHandle<_>`, and `for (item, index)` also receives the current
+///   position as a reactive `ReadSignalHandle<usize>`.
+/// - `source.indexed()` is a reactive list keyed by position. The item is a
+///   `ReadSignalHandle<_>` and the optional index is a plain `usize`.
+/// - Any owned `IntoIterator` is a static list. The item and optional index
+///   are plain values, and the list is mounted once.
 ///
 /// `field: bind(source)` inside a component patch binds that field to a
 /// reactive source. `bind` is an ordinary function exported by `leimi_view`
@@ -325,7 +332,8 @@ fn expand_recipe(
                     Vec::new(),
                     &item_outer_handles,
                 )?;
-                let item_ident = &spec.item;
+                let item_ident = spec.item.as_ref();
+                let index_ident = spec.index.as_ref();
                 let source_captures = collect_outer_captures(&spec.source, &local_names);
                 for capture in &source_captures {
                     if !contains_ident(&local_names, capture) {
@@ -335,7 +343,10 @@ fn expand_recipe(
                 let factory_captures = item_output
                     .captures
                     .iter()
-                    .filter(|capture| *capture != item_ident)
+                    .filter(|capture| {
+                        let capture = *capture;
+                        Some(capture) != item_ident && Some(capture) != index_ident
+                    })
                     .cloned()
                     .collect::<Vec<_>>();
                 for capture in &factory_captures {
@@ -356,20 +367,43 @@ fn expand_recipe(
                 let item_body = item_output.body;
                 let source = &spec.source;
                 let marker = &spec.marker;
+                let wants_index = index_ident.is_some();
+                let item_param = item_ident
+                    .map(|ident| quote! { #ident })
+                    .unwrap_or_else(|| quote! { _ });
+                let index_param = index_ident
+                    .map(|ident| quote! { #ident })
+                    .unwrap_or_else(|| quote! { _ });
+                let item_unused = item_ident
+                    .map(|ident| quote! { let _ = &#ident; })
+                    .unwrap_or_default();
+                let index_unused = index_ident
+                    .map(|ident| quote! { let _ = &#ident; })
+                    .unwrap_or_default();
+                let source_clone = source_captures.iter().map(|capture| {
+                    quote! {
+                        let #capture = #capture.clone();
+                    }
+                });
                 conditional_code.extend(quote! {
-                    let #marker = #runtime::keyed_list_slot(
-                        #source,
-                        {
-                            #(#parent_clone_bindings)*
-                            move |#item_ident| {
-                                let _ = &#item_ident;
-                                #(#item_clone_bindings)*
-                                #runtime::ViewDef::new(move || {
-                                    #item_body
-                                })
-                            }
-                        },
-                    );
+                    let #marker = {
+                        #(#source_clone)*
+                        #runtime::list_slot(
+                            #source,
+                            #wants_index,
+                            {
+                                #(#parent_clone_bindings)*
+                                move |#item_param, #index_param| {
+                                    #item_unused
+                                    #index_unused
+                                    #(#item_clone_bindings)*
+                                    #runtime::ViewDef::new(move || {
+                                        #item_body
+                                    })
+                                }
+                            },
+                        )
+                    };
                 });
             }
         }
@@ -1170,7 +1204,8 @@ struct ConditionalArm {
 
 struct ListSpec {
     marker: Ident,
-    item: Ident,
+    item: Option<Ident>,
+    index: Option<Ident>,
     source: Expr,
     body: TokenStream2,
 }
@@ -1257,10 +1292,10 @@ fn process_scene_list_item(
         if !allow_conditionals {
             return Err(syn::Error::new(
                 ident.span(),
-                "keyed list items are only supported inside `Children` lists or `bsn_list!`",
+                "list items are only supported inside `Children` lists or `bsn_list!`",
             ));
         }
-        let (item, source, body) = parse_list(item)?;
+        let (bindings, source, body) = parse_list(item)?;
         let marker = Ident::new(
             &format!("__leimi_list_marker_{}", extraction.next_marker),
             Span::call_site(),
@@ -1268,7 +1303,8 @@ fn process_scene_list_item(
         extraction.next_marker += 1;
         extraction.slots.push(SlotSpec::List(Box::new(ListSpec {
             marker: marker.clone(),
-            item,
+            item: bindings.item,
+            index: bindings.index,
             source,
             body,
         })));
@@ -1410,34 +1446,44 @@ fn parse_conditional(item: TokenStream2) -> syn::Result<Vec<ConditionalArm>> {
     Ok(arms)
 }
 
-fn parse_list(item: TokenStream2) -> syn::Result<(Ident, Expr, TokenStream2)> {
-    let mut tokens = item.into_iter();
+#[derive(Default)]
+struct ListBindings {
+    item: Option<Ident>,
+    index: Option<Ident>,
+}
+
+fn parse_list(item: TokenStream2) -> syn::Result<(ListBindings, Expr, TokenStream2)> {
+    let mut tokens = item.into_iter().peekable();
     let Some(TokenTree::Ident(for_ident)) = tokens.next() else {
-        return Err(syn::Error::new(
-            Span::call_site(),
-            "expected a keyed list item",
-        ));
+        return Err(syn::Error::new(Span::call_site(), "expected a list item"));
     };
     debug_assert_eq!(for_ident, "for");
 
-    let Some(TokenTree::Ident(item_ident)) = tokens.next() else {
+    let mut binding_tokens = TokenStream2::new();
+    let mut saw_in = false;
+    for token in tokens.by_ref() {
+        if let TokenTree::Ident(ident) = &token
+            && ident == "in"
+        {
+            saw_in = true;
+            break;
+        }
+        binding_tokens.extend(std::iter::once(token));
+    }
+    if !saw_in {
         return Err(syn::Error::new(
             for_ident.span(),
-            "the `for` item binding must be a single identifier",
-        ));
-    };
-    let Some(TokenTree::Ident(in_ident)) = tokens.next() else {
-        return Err(syn::Error::new(
-            for_ident.span(),
-            "expected `in` after the `for` item binding",
-        ));
-    };
-    if in_ident != "in" {
-        return Err(syn::Error::new(
-            in_ident.span(),
-            "expected `in` after the `for` item binding",
+            "expected `in` after the `for` bindings",
         ));
     }
+    if binding_tokens.is_empty() {
+        return Err(syn::Error::new(
+            for_ident.span(),
+            "expected a `for` binding before `in`",
+        ));
+    }
+    let pattern = syn::parse::Parser::parse2(syn::Pat::parse_single, binding_tokens)?;
+    let bindings = list_bindings_from_pattern(&pattern)?;
 
     let rest = tokens.collect::<Vec<_>>();
     let Some((body_index, body_group)) =
@@ -1467,7 +1513,7 @@ fn parse_list(item: TokenStream2) -> syn::Result<(Ident, Expr, TokenStream2)> {
     if source_tokens.is_empty() {
         return Err(syn::Error::new(
             for_ident.span(),
-            "expected a keyed list source expression",
+            "expected a list source expression",
         ));
     }
     let source = syn::parse2::<Expr>(source_tokens)?;
@@ -1478,7 +1524,46 @@ fn parse_list(item: TokenStream2) -> syn::Result<(Ident, Expr, TokenStream2)> {
             "the `for` body must be exactly one view item",
         ));
     }
-    Ok((item_ident, source, body))
+    Ok((bindings, source, body))
+}
+
+fn list_bindings_from_pattern(pattern: &Pat) -> syn::Result<ListBindings> {
+    fn binding(pattern: &Pat) -> syn::Result<Option<Ident>> {
+        match pattern {
+            Pat::Ident(ident) if ident.by_ref.is_none() && ident.subpat.is_none() => {
+                if ident.mutability.is_some() {
+                    return Err(syn::Error::new(
+                        pattern.span(),
+                        "mutable `for` bindings are not supported",
+                    ));
+                }
+                Ok(Some(ident.ident.clone()))
+            }
+            Pat::Wild(_) => Ok(None),
+            _ => Err(syn::Error::new(
+                pattern.span(),
+                "expected an identifier or `_`",
+            )),
+        }
+    }
+
+    match pattern {
+        Pat::Tuple(tuple) if tuple.elems.len() == 2 => {
+            let mut elements = tuple.elems.iter();
+            let item = binding(elements.next().expect("tuple has an item"))?;
+            let index = binding(elements.next().expect("tuple has an index"))?;
+            Ok(ListBindings { item, index })
+        }
+        other => {
+            let item = binding(other).map_err(|_| {
+                syn::Error::new(
+                    other.span(),
+                    "the `for` binding must be `item` or `(item, index)`",
+                )
+            })?;
+            Ok(ListBindings { item, index: None })
+        }
+    }
 }
 
 fn has_top_level_list_separator(tokens: &TokenStream2) -> bool {
