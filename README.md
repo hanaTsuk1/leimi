@@ -12,6 +12,7 @@
 - 用 `>child()` 在 view 中嵌套其他 view
 - 用 `if` / `else if` / `else` 条件渲染子项
 - 用 `for ... in ...` 渲染 keyed、index 和静态列表
+- 用 `context` 沿 view 树提供和读取上下文
 - 用 `bind(signal)` 直接绑定组件属性
 - `leimi_use` 提供组合式工具
 
@@ -226,6 +227,47 @@ fn static_list(rows: Vec<Row>) -> impl View {
 
 `static_row` 直接接收 `Row` 和 `usize`；需要响应式更新时改用 signal + `.keyed()` 或 `.indexed()`。
 
+## 上下文
+
+`ContextHandle<T>` 是 key，上游用 `provide_context` 把值提供到当前 view 的整棵子树，下游在 recipe 里用 `use_context` 取最近的 provider。找不到会 panic，`try_use_context` 返回 `Option`。
+
+```rust
+context_key!(THEME, SignalHandle<Theme>);
+
+fn app() -> impl View {
+    view! {
+        let theme = signal(Theme::Light);
+        provide_context(&THEME, theme);
+
+        bsn! {
+            #root
+            Children [ >panel() ]
+        }
+    }
+}
+
+fn panel() -> impl View {
+    view! {
+        let theme = use_context(&THEME);
+        let label = memo(|ctx| match *theme.get(&ctx) {
+            Theme::Light => "light",
+            Theme::Dark => "dark",
+        });
+
+        bsn! {
+            #root
+            Text(bind(label))
+        }
+    }
+}
+```
+
+- 条件分支、列表行和动态子 view 都会继承；内层提供覆盖外层，同一 view 重复提供 panic
+- `use_context` 只能在 recipe 里调用，返回 clone；响应式值提供 signal handle
+- key 用 `context_key!` 声明，也可以用 `context(value)` 在 recipe 里创建后向下传
+
+完整示例见 `examples/context.rs`。
+
 ## 异步数据与边界
 
 ```rust
@@ -331,6 +373,7 @@ fn hover_button() -> impl View {
 
 - `#text` 会在 view 里生成同名 `text`，用于获取 bsn entity
 - `memo` / `async_memo` / `effect` / `on` 的闭包会自动 move，并只 clone 实际用到的 handle
+- `context` / `use_context` 的结果会被当作可自动 clone 的本地值处理
 - 普通函数调用中直接作为参数传出的已知 handle 和外层捕获值会自动 clone
 - `>child(...)` 的参数以及子 view 调用里的闭包会自动处理捕获值的 clone/move
 - 由任意函数返回的本地 handle（例如 `operation`、`component_signal`）被多个闭包复用时仍需显式 clone；传给 `system` / `on_mount` 等普通回调的闭包也仍需自行处理捕获

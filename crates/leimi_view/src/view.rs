@@ -16,6 +16,7 @@ use leimi_reactivity::{ApplyEffectSet, ReactivitySchedule, ReadSignalHandle};
 
 use crate::{
     component::{PendingComponentRemovals, retry_pending_component_removals},
+    context::{self, ContextFrame, ContextHandle, ContextScope, ViewContextScope},
     list::{ForSource, ListSlotRuntime},
 };
 
@@ -49,11 +50,31 @@ pub struct SubViewIndex(pub usize);
 #[derive(Default)]
 pub struct ViewBuilder {
     compose: ComposeBuilder,
+    context: ContextFrame,
     children: Vec<Option<ChildSpawn>>,
     slots: Vec<SlotDef>,
 }
 
 impl ViewBuilder {
+    pub(crate) fn provide_context<T: Clone + Send + Sync + 'static>(
+        &mut self,
+        handle: &ContextHandle<T>,
+        value: T,
+    ) {
+        self.context.provide(handle, value);
+    }
+
+    pub(crate) fn lookup_context<T: Clone + 'static>(
+        &self,
+        handle: &ContextHandle<T>,
+    ) -> Option<T> {
+        self.context.lookup(handle)
+    }
+
+    fn take_context_scope(&mut self) -> Option<Arc<ContextScope>> {
+        std::mem::take(&mut self.context).into_scope()
+    }
+
     fn add_conditional(
         &mut self,
         condition: ReadSignalHandle<usize>,
@@ -109,7 +130,7 @@ fn enter_view_builder(builder: ViewBuilder) -> ViewBuilderGuard {
     ViewBuilderGuard
 }
 
-fn with_current_builder<R>(function: impl FnOnce(&mut ViewBuilder) -> R) -> R {
+pub(crate) fn with_current_builder<R>(function: impl FnOnce(&mut ViewBuilder) -> R) -> R {
     CURRENT_VIEW_BUILDER.with(|slot| {
         let mut slot = slot.borrow_mut();
         let builder = slot
@@ -202,7 +223,10 @@ impl ViewDef {
 
     fn build_recipe(&self) -> (ViewTarget, ViewBuilder) {
         let _compose_guard = leimi_compose::enter();
-        let _guard = enter_view_builder(ViewBuilder::default());
+        let _guard = enter_view_builder(ViewBuilder {
+            context: ContextFrame::new(context::current_context_parent()),
+            ..Default::default()
+        });
         let target = (self.build)();
         let mut builder = CURRENT_VIEW_BUILDER
             .with(|slot| slot.borrow_mut().take())
@@ -212,7 +236,8 @@ impl ViewDef {
     }
 
     fn spawn_root(&self, world: &mut World) -> Result<ViewInstance, BevyError> {
-        let (target, mut builder) = self.build_recipe();
+        let (target, mut builder) = context::with_context_parent(None, || self.build_recipe());
+        let context_scope = builder.take_context_scope();
 
         match target {
             ViewTarget::Scene(scene) => {
@@ -222,9 +247,12 @@ impl ViewDef {
                 builder.compose.materialize_state(world, root);
                 install_scope(world, root, &mut builder);
                 world.entity_mut(root).apply_scene(scene)?;
+                if let Some(scope) = context_scope {
+                    world.entity_mut(root).insert(ViewContextScope(scope));
+                }
                 builder.compose.materialize_effects(world, root);
                 setup_slots(world, root, &[root])?;
-                spawn_subviews(world, &[root], &mut builder.children)?;
+                spawn_subviews(world, &[root], &mut builder.children, root)?;
                 builder.compose.materialize_behaviors(world, root);
 
                 Ok(ViewInstance {
@@ -240,9 +268,12 @@ impl ViewDef {
 
                 let roots = world.spawn_scene_list(scene_list)?;
                 link_roots_to_owner(world, owner, &roots);
+                if let Some(scope) = context_scope {
+                    world.entity_mut(owner).insert(ViewContextScope(scope));
+                }
                 builder.compose.materialize_effects(world, owner);
                 setup_slots(world, owner, &roots)?;
-                spawn_subviews(world, &roots, &mut builder.children)?;
+                spawn_subviews(world, &roots, &mut builder.children, owner)?;
                 builder.compose.materialize_behaviors(world, owner);
 
                 Ok(ViewInstance { owner, roots })
@@ -252,15 +283,19 @@ impl ViewDef {
 
     fn spawn_into(&self, world: &mut World, owner: Entity) -> Result<ViewInstance, BevyError> {
         let (target, mut builder) = self.build_recipe();
+        let context_scope = builder.take_context_scope();
 
         match target {
             ViewTarget::Scene(scene) => {
                 builder.compose.materialize_state(world, owner);
                 install_scope(world, owner, &mut builder);
                 world.entity_mut(owner).apply_scene(scene)?;
+                if let Some(scope) = context_scope {
+                    world.entity_mut(owner).insert(ViewContextScope(scope));
+                }
                 builder.compose.materialize_effects(world, owner);
                 setup_slots(world, owner, &[owner])?;
-                spawn_subviews(world, &[owner], &mut builder.children)?;
+                spawn_subviews(world, &[owner], &mut builder.children, owner)?;
                 builder.compose.materialize_behaviors(world, owner);
                 Ok(ViewInstance {
                     owner,
@@ -292,9 +327,12 @@ impl ViewDef {
                         .insert_children(insert_index, &roots);
                 }
 
+                if let Some(scope) = context_scope {
+                    world.entity_mut(owner).insert(ViewContextScope(scope));
+                }
                 builder.compose.materialize_effects(world, owner);
                 setup_slots(world, owner, &roots)?;
-                spawn_subviews(world, &roots, &mut builder.children)?;
+                spawn_subviews(world, &roots, &mut builder.children, owner)?;
                 builder.compose.materialize_behaviors(world, owner);
                 Ok(ViewInstance { owner, roots })
             }
@@ -312,17 +350,21 @@ fn spawn_subviews(
     world: &mut World,
     roots: &[Entity],
     children: &mut [Option<ChildSpawn>],
+    owner: Entity,
 ) -> Result<(), BevyError> {
     let mut markers = Vec::new();
     for &root in roots {
         collect_subview_markers(world, root, &mut markers);
     }
+    let context_scope = world
+        .get::<ViewContextScope>(owner)
+        .map(|scope| scope.0.clone());
     for (entity, index) in markers {
         let child = children
             .get_mut(index)
             .and_then(Option::take)
             .unwrap_or_else(|| panic!("subview index {index} has no matching child view"));
-        child(world, entity)?;
+        context::with_context_parent(context_scope.clone(), || child(world, entity))?;
     }
     Ok(())
 }
@@ -669,7 +711,10 @@ fn reconcile_slot(world: &mut World, owner: Entity, slot_index: usize) -> Result
         .slots[slot_index]
         .take()
         .expect("view slot disappeared");
-    let result = {
+    let context_scope = world
+        .get::<ViewContextScope>(owner)
+        .map(|scope| scope.0.clone());
+    let result = context::with_context_parent(context_scope, || {
         let ViewSlot { initial, kind, .. } = &mut slot;
         match kind {
             SlotKind::Conditional(state) => {
@@ -677,7 +722,7 @@ fn reconcile_slot(world: &mut World, owner: Entity, slot_index: usize) -> Result
             }
             SlotKind::List(driver) => driver.reconcile(world, owner, parent, start_index, initial),
         }
-    };
+    });
     world
         .get_mut::<ViewScope>(owner)
         .expect("view scope disappeared")

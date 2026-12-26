@@ -490,7 +490,12 @@ fn rewrite_dsl_statement(
                 }
                 return Ok(());
             };
-            if method != "signal" && method != "memo" && method != "async_memo" {
+            if method != "signal"
+                && method != "memo"
+                && method != "async_memo"
+                && method != "context"
+                && method != "use_context"
+            {
                 if let Some(name) = local_name {
                     remove_handle(handles_in_scope, &name);
                 }
@@ -849,7 +854,7 @@ fn dsl_call_method(expression: &Expr) -> Option<Ident> {
     }
     matches!(
         segment.ident.to_string().as_str(),
-        "signal" | "memo" | "async_memo" | "effect"
+        "signal" | "memo" | "async_memo" | "effect" | "context" | "use_context"
     )
     .then(|| segment.ident.clone())
 }
